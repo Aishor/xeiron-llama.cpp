@@ -56,7 +56,7 @@ def config_files():
     }
 
 
-def model(alternate=False):
+def model(alternate=False, vision=False):
     rng = random.Random(42)
     entries, tables = {}, {}
     payload = bytearray()
@@ -99,13 +99,54 @@ def model(alternate=False):
         for proj in ("up", "gate", "down"):
             rows, cols = (256, 512) if proj == "down" else (512, 256)
             matrix(layer + "mlp." + proj + "_proj", rows, cols, 2 if alternate else 3)
-    norm("visual.norm", 0x3f80)
+    files = config_files()
+    if vision:
+        config = json.loads(files["config.json"])
+        config["vision_config"] = dict(model_type="muse_glimmer_vision", use_ij_pos_encoding=True,
+            hidden_size=256, intermediate_size=256, num_attention_heads=2, num_hidden_layers=1,
+            layer_norm_eps=1e-5, hidden_act="gelu", patch_temporal=2, video_compression_ratio=4,
+            patch_size=14, merge_size=2, pos_emb_height=32, pos_emb_width=32,
+            rope_parameters={"rope_theta": 10000}, layer_types=["full_attention"])
+        files["config.json"] = json.dumps(config)
+        files["processor_config.json"] = json.dumps({"image_processor": dict(patch_size=14, merge_size=2,
+            temporal_patch_size=2, image_mean=[0.5]*3, image_std=[0.5]*3)})
+
+        def bf16(i):
+            return struct.pack("<f", float(i))[2:]
+
+        def plain(name, shape, raw):
+            add(name, raw, shape=shape, dtype="bfloat16", quant_fmt="passthrough", is_passthrough=True)
+            entries[name] = entries.pop(name + ".weight")
+
+        def t4c(name, rows, cols):
+            blocks = rows*cols//256
+            centers = b"".join(struct.pack("<e", i)*(cols//256) for i in range(rows))
+            add(name, bytes(132*blocks) + centers + bytes(2*blocks), quant_fmt="clifford_polar_w4_enr12_sub8",
+                shape=[rows, cols], bits=4, block_size=256, pad_len=0, len_packed=128*blocks,
+                len_radii=4*blocks, len_centers=2*blocks, len_gravity=2*blocks,
+                act_scale_offset=None, act_scale_len=0, hadamard_group=64, is_passthrough=False)
+
+        plain("visual.patch_embedder.patch_embedding.weight", [256, 1176],
+              b"".join(bf16(i)*588 for i in range(512)))
+        plain("visual.patch_embedder.position_embedding_table.weight", [1024, 256], bytes(1024*256*2))
+        prefix = "visual.layers.0."
+        for norm_name in ("visual.ln_pre", "visual.ln_post", prefix+"norm1", prefix+"norm2"):
+            norm(norm_name, 0x3f80)
+            plain(norm_name+".bias", [256], bytes(512))
+        for proj in ("attn.q_proj", "attn.k_proj", "attn.v_proj", "attn.proj", "mlp.fc1", "mlp.fc2"):
+            t4c(prefix+proj, 256, 256)
+            plain(prefix+proj+".bias", [256], b"".join(bf16(i) for i in range(256)))
+        t4c("visual.adapter.fc1", 4096, 1024)
+        t4c("visual.adapter.fc2", 4096, 4096)
+        t4c("visual.head.projection", 256, 4096)
+    else:
+        norm("visual.norm", 0x3f80)
     norm("dflash.norm", 0x3f80)
     return {
         "formato": {"nombre": "XEIRON", "version": "1.0.0",
                     "required_features": ["anillos", "asimetrico", "clifford_polar", "enrejado", "hadamard", "sin_centro"]},
         "integridad": {"algoritmo": "sha256", "payload_sha256": hashlib.sha256(payload).hexdigest(), "payload_bytes": len(payload)},
-        "arch": {"custom": {"config_files": config_files()}}, "entries": entries, "enrejado": tables,
+        "arch": {"custom": {"config_files": files}}, "entries": entries, "enrejado": tables,
     }, bytes(payload)
 
 
@@ -191,6 +232,60 @@ def test(exe, directory, meta_only):
         path.write_bytes(damaged)
         output = run("meta", path, meta, error=message)
         print(f"PASS {name}: {output.strip()}")
+
+    vision_path = str(path) + "#vision"
+    path.write_bytes(serialize(toc, payload))
+    run("meta", vision_path, meta, error="missing vision_config")
+    toc, payload = model(vision=True)
+    path.write_bytes(serialize(toc, payload))
+    run("meta", vision_path, meta)
+    data = meta.read_bytes()
+    if struct.unpack_from("<4sIQ", data) != (b"GGUF", 3, 26) or b"muse-glimmer-1.5" not in data:
+        raise AssertionError("incorrect vision metadata")
+
+    def dump(name, first, count):
+        run("dump", vision_path, name, str(first), str(count), meta)
+        raw = meta.read_bytes()
+        return struct.unpack(f"<{len(raw)//4}f", raw)
+
+    for part in ("q", "k", "v"):
+        values = dump("v.blk.0.attn_" + part + ".bias", 0, 1)
+        order = [i//128*128 + (i % 128)//2 + (i % 2)*64 for i in range(256)]
+        if values != tuple(order if part != "v" else range(256)):
+            raise AssertionError("incorrect RoPE bias " + part)
+        values = dump("v.blk.0.attn_" + part + ".weight", 127, 3)
+        rows = [127, 128, 192] if part != "v" else [127, 128, 129]
+        if values != tuple(row for row in rows for _ in range(256)):
+            raise AssertionError("incorrect T4C row order " + part)
+    for slab in range(2):
+        values = dump("v.patch_embd.weight" + (".1" if slab else ""), 41, 2)
+        if values != (float(slab),)*14 + (float(2 + slab),)*14:
+            raise AssertionError("incorrect temporal patch split")
+    print("PASS vision metadata, T4C, Q/K weights and biases, V and temporal slabs")
+
+    for name, key, value, message in [
+        ("missing", None, None, "missing vision tensor"),
+        ("extra", None, None, "unread vision tensor"),
+        ("bad bias", "shape", [128, 2], "invalid BF16"),
+        ("bad patch", "dtype", "float16", "invalid BF16"),
+        ("bad matrix", "shape", [128, 512], "shape or sections"),
+        ("bad centers", "len_centers", 0, "shape or sections"),
+        ("bad rotation", "hadamard_group", 0, "Hadamard"),
+    ]:
+        broken = copy.deepcopy(toc)
+        entries = broken["entries"]
+        q = "visual.layers.0.attn.q_proj."
+        if name == "missing":
+            entries["other.weight"] = entries.pop(q + "weight")
+        elif name == "extra":
+            entries["visual.unknown"] = entries.pop(HEAD)
+        elif name == "bad patch":
+            entries["visual.patch_embedder.patch_embedding.weight"][key] = value
+        else:
+            entries[q + ("bias" if name == "bad bias" else "weight")][key] = value
+        path.write_bytes(serialize(broken, payload))
+        run("meta", vision_path, meta, error=message)
+        print("PASS vision " + name)
 
 
 def main():

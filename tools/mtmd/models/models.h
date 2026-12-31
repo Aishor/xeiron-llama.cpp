@@ -1182,6 +1182,8 @@ struct mtmd_graph_granite_docling_v2 : mtmd_graph {
 };
 
 struct mtmd_graph_muse_glimmer : mtmd_graph {
+    mutable ggml_tensor * last_input = nullptr;
+    mutable ggml_tensor * last_rotation = nullptr;
     mtmd_graph_muse_glimmer(mtmd_subcontext * ctx, const mtmd_image_f32 & img) : mtmd_graph(ctx, img) {}
     ggml_cgraph * build() override;
     ggml_tensor * build_mm(ggml_tensor * w, ggml_tensor * x) const override;

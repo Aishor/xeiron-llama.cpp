@@ -960,6 +960,14 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
                     arg.c_str(), e.what(), opt.to_string().c_str()));
             }
         }
+
+        // The embedded Muse chat template requires Jinja.
+        if (ctx_arg.ex == LLAMA_EXAMPLE_MTMD && params.chat_template.empty() && string_ends_with(params.mmproj.path, "#vision")) {
+            if (!params.use_jinja && (seen_args.count("--no-jinja") || std::getenv("LLAMA_ARG_JINJA"))) {
+                throw std::invalid_argument("the embedded Muse template requires --jinja");
+            }
+            params.use_jinja = true;
+        }
     };
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution

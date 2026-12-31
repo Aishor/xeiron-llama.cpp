@@ -1,6 +1,15 @@
 #include "models.h"
+#include "../../../src/llama-impl.h"
 
 ggml_tensor * mtmd_graph_muse_glimmer::build_mm(ggml_tensor * w, ggml_tensor * x) const {
+    if (w->type == GGML_TYPE_XE_T4C) {
+        // Q, K and V share the same activation.
+        if (x != last_input) {
+            last_input = x;
+            last_rotation = llama_mul_mat_hadamard(ctx0, x, model.xeiron_hadamard);
+        }
+        return ggml_mul_mat(ctx0, w, last_rotation);
+    }
     ggml_tensor * cur = ggml_mul_mat(ctx0, w, x);
     ggml_prec_set_acc(cur, GGML_PREC_BF16);
     return cur;

@@ -45,7 +45,7 @@ float read_half(const uint8_t * p) {
 template<ggml_type type, int bits, bool dot>
 float decode(const void * src, float * dst, int64_t n, const float * activation) {
     constexpr bool centered = type >= GGML_TYPE_XE_P4;
-    constexpr int width = centered ? 2*bits : bits == 2 ? 8 : 12;
+    constexpr int width = centered && type != GGML_TYPE_XE_T4C ? 2*bits : bits == 2 ? 8 : 12;
     constexpr int stride = 32*bits + (centered ? 8 : 6);
     const float * points = ggml_xeiron_points(type);
     GGML_ASSERT(points && n % 256 == 0);
@@ -106,6 +106,9 @@ bool ggml_xeiron_register(ggml_type type, const int8_t * points, size_t bytes, f
 }
 
 const int8_t * ggml_xeiron_trellis(ggml_type type, float * scale) {
+    if (type == GGML_TYPE_XE_T4C) {
+        type = GGML_TYPE_XE_T4;
+    }
     if (!scale || type < GGML_TYPE_XE_T2 || type > GGML_TYPE_XE_T4) {
         return nullptr;
     }
@@ -125,6 +128,7 @@ const float * ggml_xeiron_points(ggml_type type) {
             auto & table = tables[type - GGML_TYPE_XE_T2];
             return table.ready.load() ? table.points : nullptr;
         }
+        case GGML_TYPE_XE_T4C: return ggml_xeiron_points(GGML_TYPE_XE_T4);
         case GGML_TYPE_XE_P3: { static const polar<3> p; return p.points; }
         case GGML_TYPE_XE_P4: { static const polar<4> p; return p.points; }
         case GGML_TYPE_XE_P5: { static const polar<5> p; return p.points; }
@@ -149,3 +153,4 @@ GGML_XEIRON_DEFINE(p4, GGML_TYPE_XE_P4, 4)
 GGML_XEIRON_DEFINE(p5, GGML_TYPE_XE_P5, 5)
 GGML_XEIRON_DEFINE(p6, GGML_TYPE_XE_P6, 6)
 GGML_XEIRON_DEFINE(p3, GGML_TYPE_XE_P3, 3)
+GGML_XEIRON_DEFINE(t4c, GGML_TYPE_XE_T4C, 4)

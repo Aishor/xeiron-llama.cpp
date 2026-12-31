@@ -288,3 +288,66 @@ void llama_xeiron_draft_metadata(gguf_context * ctx, const nlohmann::json & toc)
     gguf_set_val_u32(ctx, "tokenizer.ggml.mask_token_id", bounded(dflash_config.at("mask_token_id"), "mask_token_id", vocab - 1, 0));
     set_vocab(ctx, files, text_config);
 }
+
+void llama_xeiron_vision_metadata(gguf_context * ctx, const json & toc) {
+    const auto & files = toc.at("arch").at("custom").at("config_files");
+    const auto root = json::parse(text(files.at("config.json")));
+    if (!root.contains("vision_config") || !root.at("vision_config").is_object()) {
+        throw std::runtime_error("XEIRON: missing vision_config");
+    }
+    const auto & v = root.at("vision_config");
+    const auto processor = json::parse(text(files.at("processor_config.json")));
+    const auto & image = processor.at("image_processor");
+    const auto embd = bounded(v.at("hidden_size"), "hidden_size", 8192);
+    const auto ff = bounded(v.at("intermediate_size"), "intermediate_size", 65536);
+    const auto layers = bounded(v.at("num_hidden_layers"), "num_hidden_layers", 256);
+    const auto heads = bounded(v.at("num_attention_heads"), "num_attention_heads", 256);
+    const auto out = bounded(root.at("text_config").at("hidden_size"), "text hidden_size", 65536);
+    if (v.at("model_type") != "muse_glimmer_vision" || v.at("use_ij_pos_encoding") != true ||
+            v.at("hidden_act") != "gelu" || v.at("patch_temporal") != 2 || v.at("video_compression_ratio") != 4 ||
+            v.at("patch_size") != 14 || v.at("merge_size") != 2 || v.at("pos_emb_height") != 32 ||
+            v.at("pos_emb_width") != 32 || v.at("rope_parameters").at("rope_theta") != 10000 ||
+            embd % 256 || ff % 256 || embd % (4*heads) || image.at("patch_size") != 14 ||
+            image.at("merge_size") != 2 || image.at("temporal_patch_size") != 2) {
+        throw std::runtime_error("XEIRON: unsupported Muse 1.5 vision configuration");
+    }
+    const auto & pattern = v.at("layer_types");
+    if (!pattern.is_array() || pattern.size() != layers) {
+        throw std::runtime_error("XEIRON: invalid vision layer_types");
+    }
+    for (uint32_t i = 0; i < layers; ++i) {
+        const bool global = (i + 1) % 4 == 0 || i + 1 == layers;
+        if (pattern.at(i) != (global ? "full_attention" : "window_attention")) {
+            throw std::runtime_error("XEIRON: unsupported vision attention pattern");
+        }
+    }
+
+    gguf_set_val_str(ctx, "general.architecture", "clip");
+    gguf_set_val_str(ctx, "general.type", "mmproj");
+    gguf_set_val_str(ctx, "general.name", "Muse Glimmer 1.5 vision");
+    gguf_set_val_bool(ctx, "clip.has_vision_encoder", true);
+    gguf_set_val_str(ctx, "clip.vision.projector_type", "muse-glimmer-1.5");
+    gguf_set_val_u32(ctx, "clip.vision.projection_dim", out);
+    gguf_set_val_u32(ctx, "clip.vision.image_size", 32*14*2);
+    gguf_set_val_u32(ctx, "clip.vision.patch_size", 14);
+    gguf_set_val_u32(ctx, "clip.vision.spatial_merge_size", 2);
+    gguf_set_val_u32(ctx, "clip.vision.embedding_length", embd);
+    gguf_set_val_u32(ctx, "clip.vision.feed_forward_length", ff);
+    gguf_set_val_u32(ctx, "clip.vision.block_count", layers);
+    gguf_set_val_u32(ctx, "clip.vision.attention.head_count", heads);
+    gguf_set_val_f32(ctx, "clip.vision.attention.layer_norm_epsilon", positive(v, "layer_norm_eps"));
+    for (const char * key : {"image_mean", "image_std"}) {
+        const auto & data = image.at(key);
+        if (!data.is_array() || data.size() != 3) {
+            throw std::runtime_error("XEIRON: invalid image normalization");
+        }
+        float values[3];
+        for (size_t i = 0; i < 3; ++i) {
+            values[i] = data.at(i).get<float>();
+            if (!std::isfinite(values[i]) || (std::string(key) == "image_std" && values[i] <= 0)) {
+                throw std::runtime_error("XEIRON: invalid image normalization");
+            }
+        }
+        gguf_set_arr_data(ctx, (std::string("clip.vision.") + key).c_str(), GGUF_TYPE_FLOAT32, values, 3);
+    }
+}

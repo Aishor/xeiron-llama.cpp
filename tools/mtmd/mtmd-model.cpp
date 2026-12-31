@@ -1,4 +1,5 @@
 #include "mtmd-impl.h"
+#include "../../src/llama-xeiron.h"
 #include "mtmd-model.h"
 #include "models/models.h"
 
@@ -30,6 +31,7 @@
 //
 
 struct mtmd_model_loader {
+    std::unique_ptr<llama_xeiron> xe;
     ggml_context_ptr ctx_meta;
     gguf_context_ptr ctx_gguf;
 
@@ -58,7 +60,16 @@ struct mtmd_model_loader {
             /*.ctx      = */ &meta,
         };
 
-        ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        if (this->fname.size() >= 7 && this->fname.compare(this->fname.size() - 7, 7, "#vision") == 0) {
+            xe = llama_xeiron_open(fname);
+            if (!xe) {
+                throw std::runtime_error(mtmd_format("invalid XEIRON vision path: %s", fname));
+            }
+            ctx_gguf = std::move(xe->meta);
+            meta = xe->ctx.release();
+        } else {
+            ctx_gguf = gguf_context_ptr(gguf_init_from_file(fname, params));
+        }
         if (!ctx_gguf.get()) {
             throw std::runtime_error(mtmd_format("%s: failed to load mmproj model from %s. Does this file exist?\n", __func__, fname));
         }
@@ -1629,8 +1640,8 @@ struct mtmd_model_loader {
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
 
-        auto fin = open_ifstream_binary(fname);
-        if (!fin) {
+        auto fin = xe ? std::ifstream() : open_ifstream_binary(fname);
+        if (!xe && !fin) {
             throw std::runtime_error(mtmd_format("%s: failed to open %s\n", __func__, fname.c_str()));
         }
 
@@ -4788,6 +4799,15 @@ struct mtmd_model_loader {
                 GGML_ASSERT(false && "unknown projector type");
         }
 
+        if (xe) {
+            if (loaded_tensor_names.size() != xe->weights.size()) {
+                throw std::runtime_error("XEIRON: not all vision tensors were loaded");
+            }
+            model.xeiron_hadamard = ggml_new_tensor_2d(model.ctx_data.get(), GGML_TYPE_F32, 64, 64);
+            ggml_set_name(model.xeiron_hadamard, "vision.hadamard");
+            model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(model.xeiron_hadamard);
+        }
+
         // load data
         {
             std::vector<uint8_t> read_buf;
@@ -4808,6 +4828,19 @@ struct mtmd_model_loader {
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
             // read the weight from file
             if (!no_alloc) {
+                if (xe) {
+                    float rot[64][64];
+                    rot[0][0] = 0.125f;
+                    for (int n = 1; n < 64; n *= 2) {
+                        for (int i = 0; i < n; ++i) {
+                            for (int j = 0; j < n; ++j) {
+                                rot[i+n][j] = rot[i][j+n] = rot[i][j];
+                                rot[i+n][j+n] = -rot[i][j];
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(model.xeiron_hadamard, rot, 0, sizeof(rot));
+                }
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
                     ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
@@ -4815,12 +4848,18 @@ struct mtmd_model_loader {
                     auto it_off = tensor_offset.find(t->name);
                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
                     const size_t offset = it_off->second;
-                    fin.seekg(offset, std::ios::beg);
-                    if (!fin) {
+                    if (!xe) {
+                        fin.seekg(offset, std::ios::beg);
+                    }
+                    if (!xe && !fin) {
                         throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (xe) {
+                        read_buf.resize(num_bytes);
+                        llama_xeiron_rows(*xe, cur, 0, ggml_nrows(cur), read_buf.data());
+                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                    } else if (ggml_backend_buft_is_host(buft)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {

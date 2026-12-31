@@ -5594,6 +5594,7 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_XE_P5:
         case GGML_TYPE_XE_P6:
         case GGML_TYPE_XE_P3:
+        case GGML_TYPE_XE_T4C:
         case GGML_TYPE_Q1_0:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_0:

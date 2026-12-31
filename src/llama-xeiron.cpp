@@ -93,6 +93,7 @@ static void add_quantized_tensor(llama_xeiron & xe, const json & toc, const json
         { "clifford_polar_w2a_enr8_sc_sub8",  { GGML_TYPE_XE_T2, 2, false } },
         { "clifford_polar_w3a_enr12_sc_sub8", { GGML_TYPE_XE_T3, 3, false } },
         { "clifford_polar_w4_enr12_sc_sub8",  { GGML_TYPE_XE_T4, 4, false } },
+        { "clifford_polar_w4_enr12_sub8",     { GGML_TYPE_XE_T4C, 4, true } },
         { "clifford_polar_w4_sub8",           { GGML_TYPE_XE_P4, 4, true } },
         { "clifford_polar_w5a_sub8",          { GGML_TYPE_XE_P5, 5, true } },
         { "clifford_polar_w6_sub8",           { GGML_TYPE_XE_P6, 6, true } },
@@ -115,14 +116,15 @@ static void add_quantized_tensor(llama_xeiron & xe, const json & toc, const json
             e.at("act_scale_len") != 0 || e.at("length") != blocks*ggml_type_size(type)) {
         throw std::runtime_error(error);
     }
-    if (!w.center && !xe.tables.count(type)) {
+    const auto lut = type == GGML_TYPE_XE_T4C ? GGML_TYPE_XE_T4 : type;
+    if (lut <= GGML_TYPE_XE_T4 && !xe.tables.count(lut)) {
         const auto & table = toc.at("enrejado").at(std::to_string(w.bits));
         const int l = w.bits == 2 ? 8 : 12;
         const float scale = table.at("escala");
         if (!table.at("escala").is_number() || table.at("L") != l || !(scale > 0) || !std::isfinite(scale)) {
             throw std::runtime_error("XEIRON: invalid trellis parameters for " + src);
         }
-        xe.tables[type] = {decode_points(table.at("puntos_int8_base64"), size_t(2) << l), scale};
+        xe.tables[lut] = {decode_points(table.at("puntos_int8_base64"), size_t(2) << l), scale};
     }
     if (require_hadamard) {
         if (e.at("hadamard_group") != 64) {
@@ -339,14 +341,103 @@ static void read_draft(llama_xeiron & xe, const json & toc, size_t base) {
     write_hadamard_metadata(xe.meta.get(), rotated, inverse_rotated);
 }
 
+static void read_vision(llama_xeiron & xe, const json & toc, size_t base) {
+    const auto & entries = toc.at("entries");
+    auto param = [&](const char * key) {
+        return int(gguf_get_val_u32(xe.meta.get(), gguf_find_key(xe.meta.get(), key)));
+    };
+    const int layers = param("clip.vision.block_count");
+    const int embd = param("clip.vision.embedding_length");
+    const int ff = param("clip.vision.feed_forward_length");
+    const int hd = embd/param("clip.vision.attention.head_count");
+    const int out = param("clip.vision.projection_dim");
+    const int adapter = 4096;
+    xe.ctx.reset(ggml_init({size_t(10 + 16*layers)*ggml_tensor_overhead(), nullptr, true}));
+    if (!xe.ctx) {
+        throw std::runtime_error("XEIRON: failed to allocate vision tensor metadata");
+    }
+    std::unordered_set<std::string> seen;
+    auto entry = [&](const std::string & name) -> const json & {
+        if (!entries.contains(name)) {
+            throw std::runtime_error("XEIRON: missing vision tensor " + name);
+        }
+        seen.insert(name);
+        return entries.at(name);
+    };
+    auto plain = [&](const std::string & src, const std::string & dst, int cols, int rows = 1, bool permute = false) {
+        const auto & e = entry(src);
+        const auto shape = rows == 1 ? json::array({cols}) : json::array({rows, cols});
+        if (e.at("shape") != shape || e.at("quant_fmt") != "passthrough" || e.at("is_passthrough") != true ||
+                e.at("dtype") != "bfloat16" || e.at("length") != size_t(rows)*cols*2) {
+            throw std::runtime_error("XEIRON: invalid BF16 shape or format for " + src);
+        }
+        const bool patch = dst == "v.patch_embd.weight";
+        for (int slab = 0; slab < (patch ? 2 : 1); ++slab) {
+            const std::string name = dst + (slab ? ".1" : "");
+            auto * t = patch ? ggml_new_tensor_4d(xe.ctx.get(), GGML_TYPE_F16, 14, 14, 3, rows)
+                             : ggml_new_tensor_2d(xe.ctx.get(), GGML_TYPE_F32, cols, rows);
+            ggml_set_name(t, name.c_str());
+            gguf_add_tensor(xe.meta.get(), t);
+            llama_xeiron_weight w{};
+            w.offset = base + e.at("offset").get<size_t>() + slab*size_t(cols);
+            w.head_dim = permute ? hd : 0;
+            xe.weights.emplace(name, w);
+        }
+    };
+    std::vector<std::string> rotated, inverse;
+    auto matrix = [&](const std::string & src, const std::string & dst, int cols, int rows, bool permute = false) {
+        const std::string name = src + ".weight";
+        if (entry(name).at("quant_fmt") != "clifford_polar_w4_enr12_sub8") {
+            throw std::runtime_error("XEIRON: unsupported vision format for " + name);
+        }
+        add_quantized_tensor(xe, toc, entries, base, name, dst, cols, rows, hd, permute, false, true, rotated, inverse);
+    };
+    auto norm = [&](const std::string & src, const std::string & dst) {
+        plain(src + ".weight", dst + ".weight", embd);
+        plain(src + ".bias", dst + ".bias", embd);
+    };
+    plain("visual.patch_embedder.patch_embedding.weight", "v.patch_embd.weight", 2*3*14*14, embd);
+    plain("visual.patch_embedder.position_embedding_table.weight", "v.position_embd.weight", embd, 32*32);
+    norm("visual.ln_pre", "v.pre_ln");
+    norm("visual.ln_post", "v.post_ln");
+    for (int i = 0; i < layers; ++i) {
+        const std::string src = "visual.layers." + std::to_string(i) + ".";
+        const std::string dst = "v.blk." + std::to_string(i) + ".";
+        auto linear = [&](const char * from, const char * to, int cols, int rows, bool permute = false) {
+            matrix(src + from, dst + to, cols, rows, permute);
+            plain(src + from + ".bias", dst + to + ".bias", rows, 1, permute);
+        };
+        norm(src + "norm1", dst + "ln1");
+        norm(src + "norm2", dst + "ln2");
+        linear("attn.q_proj", "attn_q", embd, embd, true);
+        linear("attn.k_proj", "attn_k", embd, embd, true);
+        linear("attn.v_proj", "attn_v", embd, embd);
+        linear("attn.proj", "attn_out", embd, embd);
+        linear("mlp.fc1", "ffn_up", embd, ff);
+        linear("mlp.fc2", "ffn_down", ff, embd);
+    }
+    matrix("visual.adapter.fc1", "mm.0", 4*embd, adapter);
+    matrix("visual.adapter.fc2", "mm.1", adapter, adapter);
+    matrix("visual.head.projection", "mm.2", adapter, out);
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it.key().compare(0, 7, "visual.") == 0 && !seen.count(it.key())) {
+            throw std::runtime_error("XEIRON: unread vision tensor " + it.key());
+        }
+    }
+}
+
 std::unique_ptr<llama_xeiron> llama_xeiron_open(const char * path, FILE * file) {
     auto xe = std::make_unique<llama_xeiron>();
     bool draft = false;
+    bool vision = false;
     std::string open_path;
     if (path && *path) {
         open_path = path;
         if (open_path.size() >= 7 && open_path.compare(open_path.size() - 7, 7, "#dflash") == 0) {
             draft = true;
+            open_path.resize(open_path.size() - 7);
+        } else if (open_path.size() >= 7 && open_path.compare(open_path.size() - 7, 7, "#vision") == 0) {
+            vision = true;
             open_path.resize(open_path.size() - 7);
         }
     }
@@ -370,7 +461,10 @@ std::unique_ptr<llama_xeiron> llama_xeiron_open(const char * path, FILE * file) 
     uint64_t base = 0;
     const auto toc = llama_xeiron_read(file, &base);
     xe->meta.reset(gguf_init_empty());
-    if (draft) {
+    if (vision) {
+        llama_xeiron_vision_metadata(xe->meta.get(), toc);
+        read_vision(*xe, toc, base);
+    } else if (draft) {
         llama_xeiron_draft_metadata(xe->meta.get(), toc);
         read_draft(*xe, toc, base);
     } else {
@@ -397,6 +491,22 @@ void llama_xeiron_rows(const llama_xeiron & xe, const ggml_tensor * t, size_t fi
     if (!count || first >= rows || count > rows - first) {
         throw std::runtime_error("XEIRON: invalid row range");
     }
+    if (t->type == GGML_TYPE_F16) {
+        // Each output channel stores two consecutive [3, 14, 14] temporal slices.
+        const size_t width = t->ne[0], slab = t->ne[1]*t->ne[2];
+        auto * out = static_cast<ggml_fp16_t *>(dst);
+        std::vector<ggml_bf16_t> buf(width*slab);
+        for (size_t r = first; r < first + count; ) {
+            const size_t take = std::min(first + count - r, slab - r%slab);
+            const size_t off = (r/slab*2*slab + r%slab)*width;
+            read_section(xe.file.get(), w.offset + off*2, buf.data(), take*width*2);
+            for (size_t i = 0; i < take*width; ++i) {
+                *out++ = ggml_fp32_to_fp16(ggml_bf16_to_fp32(buf[i]));
+            }
+            r += take;
+        }
+        return;
+    }
     if (t->type == GGML_TYPE_F32) {
         float * out = static_cast<float *>(dst);
         if (!w.offset) {
@@ -407,15 +517,18 @@ void llama_xeiron_rows(const llama_xeiron & xe, const ggml_tensor * t, size_t fi
                 const size_t row = first + r;
                 read_section(xe.file.get(), w.offset + row*size_t(t->ne[0])*sizeof(ggml_bf16_t), norm.data(), norm.size()*sizeof(norm[0]));
                 for (size_t i = 0; i < norm.size(); ++i) {
-                    out[r*size_t(t->ne[0]) + i] = ggml_bf16_to_fp32(norm[i]) + w.bias;
+                    const size_t hd = w.head_dim;
+                    const size_t j = hd ? i/hd*hd + (i % hd)/2 + (i % 2)*(hd/2) : i;
+                    out[r*size_t(t->ne[0]) + i] = ggml_bf16_to_fp32(norm[j]) + w.bias;
                 }
             }
         }
         return;
     }
-    if (!w.center) {
-        const auto & table = xe.tables.at(t->type);
-        if (!ggml_xeiron_register(t->type, table.data.data(), table.data.size(), table.scale)) {
+    const auto lut = t->type == GGML_TYPE_XE_T4C ? GGML_TYPE_XE_T4 : t->type;
+    if (lut <= GGML_TYPE_XE_T4) {
+        const auto & table = xe.tables.at(lut);
+        if (!ggml_xeiron_register(lut, table.data.data(), table.data.size(), table.scale)) {
             throw std::runtime_error("XEIRON: conflicting trellis table for " + std::string(ggml_type_name(t->type)));
         }
     }

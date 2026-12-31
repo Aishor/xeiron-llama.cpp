@@ -1266,7 +1266,10 @@ static const ggml_type other_types[] = {
 #endif
 
 void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
-    for (ggml_type type : {GGML_TYPE_XE_T2, GGML_TYPE_XE_T3, GGML_TYPE_XE_T4, GGML_TYPE_XE_P4, GGML_TYPE_XE_P5, GGML_TYPE_XE_P6, GGML_TYPE_XE_P3}) {
+    for (ggml_type type : {GGML_TYPE_XE_T2, GGML_TYPE_XE_T3, GGML_TYPE_XE_T4, GGML_TYPE_XE_P4, GGML_TYPE_XE_P5, GGML_TYPE_XE_P6, GGML_TYPE_XE_P3, GGML_TYPE_XE_T4C}) {
+        if (type == GGML_TYPE_XE_T4C) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 37, 4096, 1536, {1, 1}, {1, 1}));
+        }
         for (int n : {1, 2, 4, 8, 16, 512}) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 37, n, 7*256, {1, 1}, {1, 1}));
         }

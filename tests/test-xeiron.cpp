@@ -16,7 +16,7 @@
 
 static void dump(const llama_xeiron & xe, const char * name, const char * starts, size_t count, const char * path) {
     auto * t = ggml_get_tensor(xe.ctx.get(), name);
-    if (!t || !count || count > size_t(t->ne[1])) {
+    if (!t || !count || count > size_t(ggml_nrows(t))) {
         throw std::runtime_error("invalid tensor or row count");
     }
     std::unique_ptr<FILE, decltype(&fclose)> output(strcmp(path, "-") ? ggml_fopen(path, "wb") : stdout, fclose);
@@ -42,6 +42,8 @@ static void dump(const llama_xeiron & xe, const char * name, const char * starts
             }
             if (t->type == GGML_TYPE_F32) {
                 memcpy(values.data(), data.data(), n*sizeof(float));
+            } else if (t->type == GGML_TYPE_F16) {
+                ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t *>(data.data()), values.data(), n);
             } else {
                 ggml_get_type_traits(t->type)->to_float(data.data(), values.data(), n);
             }
@@ -53,7 +55,7 @@ static void dump(const llama_xeiron & xe, const char * name, const char * starts
 }
 
 static void test_blocks() {
-    for (int id = GGML_TYPE_XE_T2; id <= GGML_TYPE_XE_P3; ++id) {
+    for (int id = GGML_TYPE_XE_T2; id <= GGML_TYPE_XE_T4C; ++id) {
         const auto type = ggml_type(id);
         const size_t stride = ggml_type_size(type);
         const bool trellis = type <= GGML_TYPE_XE_T4;
