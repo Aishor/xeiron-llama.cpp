@@ -1,0 +1,26 @@
+# XEIRON text models
+
+This fork loads Muse Glimmer 1.5 text weights, the tokenizer and the chat template directly from a local XEIRON container. Use the same model option as for GGUF.
+
+```sh
+llama-server -m Muse-Glimmer-1.5-30B-A3-L.xeiron -ngl 0 -c 4096
+llama-server -m Muse-Glimmer-1.5-30B-A3-L.xeiron -ngl 99
+```
+
+The first command uses CPU inference. The second requires a CUDA build and sufficient VRAM. Specify a smaller context if required.
+
+The loader checks the header, TOC SHA-256, required features, tensor shapes and byte ranges. It does not authenticate the file or hash the full payload. Use trusted files. Vision and draft tensors are skipped.
+
+The reader supports 256-weight blocks with eight ring scales, T2/T3/T4 trellis weights without centers and P4/P5/P6 polar weights with centers. It repacks weight sections into contiguous blocks during loading, so direct mmap and direct I/O are disabled. The CPU implementation is a correctness reference.
+
+## CUDA
+
+Device weights have four contiguous sections for indices, ring scales, optional centers and gravity. Their total size matches the CPU blocks. Use the backend tensor transfer functions for host access. They translate offsets, including partial transfers and aligned views. A direct device copy is valid for complete matching buffers. Copies of views use the backend fallback. Multiplication and row lookup require contiguous matrices. The transfer path uses stream-ordered CUDA allocations with up to 8 MiB of temporary storage per transfer.
+
+GET_ROWS uses the original FP32 table. MUL_MAT quantizes FP32 activations to signed int8 with one scale per 32 values. Each warp decodes rings from the original trellis codes or a quantized polar table. Polar centers use the sum of the original activations. Batches of 1-3 tokens use DP4A with one row per warp. Batches of 4-16 tokens share activation reads across four rows. On Ampere or newer CUDA builds, larger batches expand up to 64 MiB of int8 weights per tile plus scales and use m16n8k32 tensor cores. The per-ring integer results are scaled and accumulated in FP32. Other builds use tiled FP16 cuBLAS for large batches.
+
+Set `GGML_CUDA_XEIRON_REF=1` before starting the process to use the original FP32 products for up to 16 tokens and FP16 cuBLAS for larger batches. Both modes use the same device storage. Use the CPU backend to check the layout independently. The int8 paths introduce rounding differences and are not bitwise equivalent to the reference.
+
+**Process limit.** Each trellis bit depth has one immutable table per process. If its points or scale differ, loading fails even after the first model is unloaded. Use a separate process for incompatible tables. Quantization, model splitting across files and multi-GPU row or tensor partitioning are unsupported.
+
+For CPU tests, build `test-xeiron` and run `python tests/test-xeiron.py build/bin/test-xeiron`. The test generates small models and damaged files. The optional `tests/test-xeiron-reference.py` compares real weights against NumPy and the original BF16 tensors. Use `test-backend-ops -b CPU -o MUL_MAT,GET_ROWS -p xe_ -j 1` for the six weight types. On a CUDA machine replace `CPU` with `CUDA0` and confirm all 60 cases ran.

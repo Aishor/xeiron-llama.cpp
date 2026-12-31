@@ -32,6 +32,7 @@
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
 #include "ggml-cuda/getrows.cuh"
+#include "ggml-cuda/xeiron.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
 #include "ggml-cuda/mm.cuh"
@@ -1028,6 +1029,13 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    for (auto * table : xeiron_tables) {
+        if (table) {
+            CUDA_CHECK(cudaFree(table));
+        }
+    }
+#endif
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
@@ -1221,6 +1229,13 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, nullptr, nullptr, offset, size, cudaStreamPerThread, 1, 0, 0, value);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1229,6 +1244,13 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, data, nullptr, offset, size, cudaStreamPerThread);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
 #ifdef GGML_USE_HIP
     if (size >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
@@ -1245,6 +1267,13 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, nullptr, data, offset, size, cudaStreamPerThread);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1254,6 +1283,13 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, data, nullptr, offset, size, cudaStreamPerThread, n_copies, stride_tensor, stride_data);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
 #ifdef GGML_USE_HIP
     if (size*n_copies >= ggml_backend_cuda_buffer_context::staged_memcpy_min_bytes &&
             ctx->memcpy_host_to_device_staged(
@@ -1272,12 +1308,31 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, nullptr, data, offset, size, cudaStreamPerThread, n_copies, stride_tensor, stride_data);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
+#endif
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
 static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, struct ggml_tensor * const * tensors, const void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (ggml_cuda_is_xeiron(tensors[i]->type)) {
+            for (size_t j = 0; j < n_tensors; ++j) {
+                if (sizes[j]) {
+                    ggml_backend_cuda_buffer_set_tensor(buffer, tensors[j], data[j], offsets[j], sizes[j]);
+                }
+            }
+            return;
+        }
+    }
+#endif
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1303,6 +1358,18 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * tensors, void * const * data, const size_t * offsets, const size_t * sizes, size_t n_tensors) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (ggml_cuda_is_xeiron(tensors[i]->type)) {
+            for (size_t j = 0; j < n_tensors; ++j) {
+                if (sizes[j]) {
+                    ggml_backend_cuda_buffer_get_tensor(buffer, tensors[j], data[j], offsets[j], sizes[j]);
+                }
+            }
+            return;
+        }
+    }
+#endif
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
@@ -1328,6 +1395,11 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_xeiron_needs_copy(src, dst)) {
+        return false;
+    }
+#endif
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1353,6 +1425,13 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const struct ggml_tensor * const * srcs, struct ggml_tensor * const * dsts, size_t n_tensors) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    for (size_t i = 0; i < n_tensors; ++i) {
+        if (ggml_cuda_xeiron_needs_copy(srcs[i], dsts[i])) {
+            return false;
+        }
+    }
+#endif
     ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     for (size_t i = 0; i < n_tensors; i++) {
@@ -1996,6 +2075,12 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //}
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if ((dst->op == GGML_OP_MUL_MAT || dst->op == GGML_OP_GET_ROWS) && ggml_cuda_is_xeiron(dst->src[0]->type)) {
+        ggml_cuda_xeiron(ctx, dst);
+        return true;
+    }
+#endif
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -2386,6 +2471,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, data, nullptr, offset, size, cuda_ctx->stream());
+        return;
+    }
+#endif
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2395,6 +2486,12 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, nullptr, data, offset, size, cuda_ctx->stream());
+        return;
+    }
+#endif
 
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -2405,6 +2502,12 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, data, nullptr, offset, size, cuda_ctx->stream(), n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -2416,12 +2519,23 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_is_xeiron(tensor->type)) {
+        ggml_cuda_xeiron_transfer(tensor, nullptr, data, offset, size, cuda_ctx->stream(), n_copies, stride_tensor, stride_data);
+        return;
+    }
+#endif
 
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
 static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ggml_cuda_xeiron_needs_copy(src, dst)) {
+        return false;
+    }
+#endif
     ggml_backend_buffer_t buf_src = src->view_src ? src->view_src->buffer : src->buffer;
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
@@ -2999,6 +3113,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
 #endif // USE_CUDA_GRAPH
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (!use_cuda_graph || cuda_graph_update_required) {
+        ggml_cuda_xeiron_prepare(*cuda_ctx, cgraph);
+    }
+#endif
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
         {
@@ -3619,6 +3738,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         }
     }
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_GET_ROWS) && ggml_cuda_is_xeiron(op->src[0]->type)) {
+        return ggml_cuda_xeiron_supports(op);
+    }
+    if (op->op != GGML_OP_NONE && op->op != GGML_OP_VIEW && op->op != GGML_OP_RESHAPE &&
+            op->op != GGML_OP_PERMUTE && op->op != GGML_OP_TRANSPOSE) {
+        for (const auto * src : op->src) {
+            if (src && ggml_cuda_is_xeiron(src->type)) {
+                return false;
+            }
+        }
+    }
+#endif
     switch (op->op) {
         case GGML_OP_UNARY:
             switch (ggml_get_unary_op(op)) {

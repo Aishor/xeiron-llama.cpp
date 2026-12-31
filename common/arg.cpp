@@ -1134,7 +1134,7 @@ static void common_params_print_completion(common_params_context & ctx_arg) {
 
     printf("    case \"$prev\" in\n");
     printf("        --model|-m)\n");
-    printf("            COMPREPLY=( $(compgen -f -X '!*.gguf' -- \"$cur\") $(compgen -d -- \"$cur\") )\n");
+    printf("            COMPREPLY=( $(compgen -f -X '!*.gguf' -- \"$cur\") $(compgen -f -X '!*.xeiron' -- \"$cur\") $(compgen -d -- \"$cur\") )\n");
     printf("            return 0\n");
     printf("            ;;\n");
     printf("        --grammar-file)\n");

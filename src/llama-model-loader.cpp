@@ -570,7 +570,24 @@ llama_model_loader::llama_model_loader(
     this->use_mmap      = load_mode == LLAMA_LOAD_MODE_MMAP || load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK || load_mode == LLAMA_LOAD_MODE_AUTO;
     this->use_direct_io = load_mode == LLAMA_LOAD_MODE_DIRECT_IO;
 
-    if (!fname.empty()) {
+    xeiron = llama_xeiron_open(fname.c_str(), file);
+    if (xeiron) {
+        if (splits.size() > 1) {
+            throw std::runtime_error("XEIRON: split files are not supported");
+        }
+        use_direct_io = use_mmap = false;
+        metadata_ptr = std::move(xeiron->meta);
+        metadata = metadata_ptr.get();
+        get_key(llm_kv(LLM_KV_GENERAL_ARCHITECTURE), arch_name);
+        llm_kv = LLM_KV(llm_arch_from_string(arch_name));
+        files.emplace_back(new llama_file(xeiron->file.get()));
+        contexts.emplace_back(std::move(xeiron->ctx));
+        for (auto * cur = ggml_get_first_tensor(contexts.back().get()); cur; cur = ggml_get_next_tensor(contexts.back().get(), cur)) {
+            n_elements += ggml_nelements(cur);
+            n_bytes += ggml_nbytes(cur);
+            weights_map.emplace(cur->name, llama_tensor_weight(xeiron->weights.at(cur->name).offset, cur));
+        }
+    } else if (!fname.empty()) {
         // Load the main GGUF
         struct ggml_context * ctx = NULL;
         struct gguf_init_params params = {
@@ -813,7 +830,7 @@ llama_model_loader::llama_model_loader(
     fver = (enum llama_fver) gguf_get_version(metadata);
 
     LLAMA_LOG_INFO("%s: loaded meta data with %d key-value pairs and %d tensors from %s (version %s)\n",
-            __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), llama_file_version_name(fver));
+            __func__, n_kv, n_tensors, fname.empty() ? "(file*)" : fname.c_str(), xeiron ? "XEIRON v1" : llama_file_version_name(fver));
 
     // determine file type based on the number of tensors for each quantization and print meta data
     // TODO: make optional
@@ -845,6 +862,12 @@ llama_model_loader::llama_model_loader(
         }
 
         switch (type_max) {
+            case GGML_TYPE_XE_T2:
+            case GGML_TYPE_XE_T3:
+            case GGML_TYPE_XE_T4:
+            case GGML_TYPE_XE_P4:
+            case GGML_TYPE_XE_P5:
+            case GGML_TYPE_XE_P6: ftype = LLAMA_FTYPE_GUESSED; break;
             case GGML_TYPE_F32:     ftype = LLAMA_FTYPE_ALL_F32;        break;
             case GGML_TYPE_F16:     ftype = LLAMA_FTYPE_MOSTLY_F16;     break;
             case GGML_TYPE_BF16:    ftype = LLAMA_FTYPE_MOSTLY_BF16;    break;
@@ -1716,6 +1739,9 @@ void llama_model_loader::unmap_weight(const llama_tensor_weight & w) const {
 }
 
 const void * llama_model_loader::load_data_range(const llama_tensor_weight & w, size_t offs, size_t size, void * buf) const {
+    if (xeiron) {
+        throw std::runtime_error("XEIRON: raw weight ranges are not available");
+    }
     GGML_ASSERT(offs + size <= ggml_nbytes(w.tensor));
 
     const void * data = buf;
@@ -1770,7 +1796,7 @@ bool llama_model_loader::load_all_data(
     std::vector<void *> host_ptrs;
     size_t buffer_idx = 0; // buffer to use for async loads
     ggml_backend_t upload_backend = [&](const char * func) -> ggml_backend_t {
-        if (use_mmap || check_tensors) {
+        if (xeiron || use_mmap || check_tensors) {
             return nullptr;
         }
         // When not using mmaped io use async uploads from pinned memory to GPU memory.
@@ -1888,7 +1914,9 @@ bool llama_model_loader::load_all_data(
 
         const bool from_mapping = use_mmap || lazy.has(cur);
 
-        if (from_mapping) {
+        if (xeiron) {
+            llama_xeiron_load(*xeiron, cur, check_tensors);
+        } else if (from_mapping) {
             const auto & mapping = mappings.at(weight->idx);
             uint8_t * data = (uint8_t *) mapping->addr() + weight->offs;
 
@@ -2070,12 +2098,12 @@ bool llama_model_loader::load_all_data(
 }
 
 std::string llama_model_loader::ftype_name() const {
-    return llama_ftype_name(ftype);
+    return xeiron ? "XEIRON mixed" : llama_ftype_name(ftype);
 }
 
 void llama_model_loader::print_info() const {
-    LLAMA_LOG_INFO("%s: file format = %s\n", __func__, llama_file_version_name(fver));
-    LLAMA_LOG_INFO("%s: file type   = %s\n", __func__, llama_ftype_name(ftype));
+    LLAMA_LOG_INFO("%s: file format = %s\n", __func__, xeiron ? "XEIRON v1" : llama_file_version_name(fver));
+    LLAMA_LOG_INFO("%s: file type   = %s\n", __func__, ftype_name().c_str());
     if (n_bytes < GiB) {
         LLAMA_LOG_INFO("%s: file size   = %.2f MiB (%.2f BPW) \n", __func__, n_bytes/1024.0/1024.0,        n_bytes*8.0/n_elements);
     } else {

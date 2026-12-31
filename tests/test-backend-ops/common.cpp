@@ -2,6 +2,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
+#include "ggml-xeiron.h"
 
 #include <algorithm>
 #include <array>
@@ -85,8 +86,42 @@ int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
+// XEIRON only supports decoding. Generate complete blocks directly.
+static void init_tensor_xeiron(ggml_tensor * tensor) {
+    const ggml_type type = tensor->type;
+    const bool trellis = type <= GGML_TYPE_XE_T4;
+    std::mt19937 rng(0x58454952u + type);
+    if (trellis) {
+        std::vector<int8_t> points(type == GGML_TYPE_XE_T2 ? 512 : 8192);
+        for (auto & point : points) {
+            point = (int8_t) ((int) (rng() % 255) - 127);
+        }
+        GGML_ASSERT(ggml_xeiron_register(type, points.data(), points.size(), 1.0f / (131 + type - GGML_TYPE_XE_T2)));
+    }
+
+    const size_t block_size = ggml_type_size(type);
+    std::vector<uint8_t> data(ggml_nbytes(tensor));
+    for (size_t end = block_size; end <= data.size(); end += block_size) {
+        // Packed indices and ring nibbles can take any bit pattern.
+        for (size_t i = end - block_size; i < end - (trellis ? 2 : 4); ++i) {
+            data[i] = (uint8_t) rng();
+        }
+        if (!trellis) {
+            const ggml_fp16_t center = ggml_fp32_to_fp16(((int) (rng() % 257) - 128) / 8192.0f);
+            memcpy(&data[end - 4], &center, sizeof(center));
+        }
+        const ggml_fp16_t gravity = ggml_fp32_to_fp16((32 + rng() % 225) / 2048.0f);
+        memcpy(&data[end - 2], &gravity, sizeof(gravity));
+    }
+    ggml_backend_tensor_set(tensor, data.data(), 0, data.size());
+}
+
 void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     if (ggml_is_empty(tensor)) {
+        return;
+    }
+    if (tensor->type >= GGML_TYPE_XE_T2 && tensor->type <= GGML_TYPE_XE_P6) {
+        init_tensor_xeiron(tensor);
         return;
     }
 

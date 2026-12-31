@@ -441,6 +441,9 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
 }
 
 llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
+    if (ml.xeiron && (params.split_mode == LLAMA_SPLIT_MODE_ROW || params.split_mode == LLAMA_SPLIT_MODE_TENSOR)) {
+        throw std::runtime_error("XEIRON: use layer splitting or a single device");
+    }
     llm_arch arch = ml.get_arch();
     if (arch == LLM_ARCH_UNKNOWN) {
         throw std::runtime_error("unknown model architecture: '" + ml.get_arch_name() + "'");
@@ -2327,6 +2330,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
         switch (arch) {
+            case LLM_ARCH_MUSE_GLIMMER:
             case LLM_ARCH_LFM3:
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_QWEN3:

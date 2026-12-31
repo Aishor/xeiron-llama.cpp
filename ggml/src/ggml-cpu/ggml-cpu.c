@@ -13,6 +13,7 @@
 #include "vec.h"
 #include "ops.h"
 #include "ggml.h"
+#include "ggml-xeiron.h"
 #include "common.h"
 #include "tiled/tiled.h"
 
@@ -216,6 +217,12 @@ typedef pthread_t ggml_thread_t;
 #endif
 
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+    [GGML_TYPE_XE_T2] = { .vec_dot = ggml_xeiron_dot_t2, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_XE_T3] = { .vec_dot = ggml_xeiron_dot_t3, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_XE_T4] = { .vec_dot = ggml_xeiron_dot_t4, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_XE_P4] = { .vec_dot = ggml_xeiron_dot_p4, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_XE_P5] = { .vec_dot = ggml_xeiron_dot_p5, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_XE_P6] = { .vec_dot = ggml_xeiron_dot_p6, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
     [GGML_TYPE_F32] = {
         .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,

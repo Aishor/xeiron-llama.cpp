@@ -4,6 +4,7 @@
 
 #include "build-info.h"
 #include "common.h"
+#include "../src/llama-xeiron.h"
 
 #include "../src/llama-ext.h"
 
@@ -1239,7 +1240,14 @@ common_gguf_info common_get_gguf_info(const std::string & fname) {
         /* .ctx      = */ nullptr,
     };
 
-    gguf_context_ptr gguf_ctx(gguf_init_from_file(fname.c_str(), gguf_params));
+    gguf_context_ptr gguf_ctx;
+    try {
+        auto xe = llama_xeiron_open(fname.c_str());
+        gguf_ctx.reset(xe ? xe->meta.release() : gguf_init_from_file(fname.c_str(), gguf_params));
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return info;
+    }
     if (!gguf_ctx) {
         return info; // missing or unreadable file
     }

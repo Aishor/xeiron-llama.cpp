@@ -5614,6 +5614,26 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     const size_t nb = nbytes/ggml_type_size(type);
 
     switch (type) {
+        case GGML_TYPE_XE_T2:
+        case GGML_TYPE_XE_T3:
+        case GGML_TYPE_XE_T4:
+        case GGML_TYPE_XE_P4:
+        case GGML_TYPE_XE_P5:
+        case GGML_TYPE_XE_P6:
+            {
+                const size_t stride = ggml_type_size(type);
+                const size_t tail = type >= GGML_TYPE_XE_P4 ? 4 : 2;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint8_t * end = (const uint8_t *) data + (i + 1)*stride;
+                    for (size_t j = 2; j <= tail; j += 2) {
+                        ggml_fp16_t value;
+                        memcpy(&value, end - j, sizeof(value));
+                        if ((value & 0x7c00) == 0x7c00) {
+                            return false;
+                        }
+                    }
+                }
+            } break;
         case GGML_TYPE_BF16:
             {
                 int nans = 0;

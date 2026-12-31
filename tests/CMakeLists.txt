@@ -30,6 +30,9 @@ function(llama_build source)
     endif()
 endfunction()
 
+llama_build(test-xeiron.cpp LINK llama)
+add_test(NAME test-xeiron COMMAND test-xeiron)
+
 function(llama_test target)
     include(CMakeParseArguments)
     set(options)

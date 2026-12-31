@@ -6,6 +6,7 @@
 #include "llama-arch.h"
 #include "llama-hparams.h"
 #include "llama-mmap.h"
+#include "llama-xeiron.h"
 
 #include "ggml-cpp.h"
 
@@ -34,6 +35,8 @@ struct llama_model_loader {
         size_t   offs; // tensor data offset in the original file
 
         ggml_tensor * tensor;
+
+        llama_tensor_weight(size_t offset, ggml_tensor * tensor) : idx(0), offs(offset), tensor(tensor) {}
 
         llama_tensor_weight(const llama_file * file, uint16_t idx, const struct gguf_context * gguf_ctx, ggml_tensor * tensor) : idx(idx), tensor(tensor) {
             const int tensor_idx = gguf_find_tensor(gguf_ctx,  ggml_get_name(tensor));
@@ -126,6 +129,7 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
+    std::unique_ptr<llama_xeiron> xeiron;
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;

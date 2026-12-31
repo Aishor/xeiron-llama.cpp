@@ -402,7 +402,7 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
                 continue;
             }
             const std::string fname = entry.path().filename().string();
-            if (!string_ends_with(fname, ".gguf")) {
+            if (!string_ends_with(fname, ".gguf") && !string_ends_with(fname, ".xeiron")) {
                 continue;
             }
             if (is_mmproj_file(fname)) {
@@ -439,7 +439,7 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
             continue;
         }
         const std::string fname = entry.path().filename().string();
-        if (!string_ends_with(fname, ".gguf")) {
+        if (!string_ends_with(fname, ".gguf") && !string_ends_with(fname, ".xeiron")) {
             continue;
         }
         if (is_mmproj_file(fname) || is_draft_file(fname)) {
@@ -447,7 +447,7 @@ common_presets common_preset_context::load_from_models_dir(const std::string & m
         }
         // single file model
         std::string name = fname;
-        string_replace_all(name, ".gguf", "");
+        string_replace_all(name, string_ends_with(fname, ".xeiron") ? ".xeiron" : ".gguf", "");
         models.push_back({
             /* name        */ name,
             /* path        */ entry.path().string(),
