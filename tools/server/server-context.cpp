@@ -407,6 +407,7 @@ struct server_slot {
     common_chat_input generated;
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
+    size_t n_sent_tokens = 0; // how many of generated_tokens were streamed
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
 
     std::vector<completion_token_output> generated_token_probs;
@@ -554,6 +555,7 @@ struct server_slot {
             spec_ckpt.clear();
         }
         generated_tokens.clear();
+        n_sent_tokens = 0;
         generated_token_probs.clear();
         json_schema = json();
 
@@ -2732,7 +2734,13 @@ private:
             res->is_begin = true;
         } else {
             res->content = slot.generated.substr(slot.n_sent_text - tkn.text_to_send.size(), tkn.text_to_send.size());
-            res->tokens.assign(1, tkn.tok);
+            if (slot.n_sent_tokens < slot.generated_tokens.size()) {
+                // includes the tokens held back while a UTF-8 character was incomplete
+                res->tokens.assign(slot.generated_tokens.begin() + slot.n_sent_tokens, slot.generated_tokens.end());
+                slot.n_sent_tokens = slot.generated_tokens.size();
+            } else {
+                res->tokens.assign(1, tkn.tok);
+            }
         }
 
         res->n_decoded             = slot.stats.n_gen;
@@ -2786,7 +2794,7 @@ private:
         // in stream mode, content and tokens are already in last partial chunk
         if (slot.task->params.stream) {
             res->content     = {};
-            res->tokens      = llama_tokens{};
+            res->tokens.assign(slot.generated_tokens.begin() + slot.n_sent_tokens, slot.generated_tokens.end());
         } else {
             res->content     = std::move(slot.generated);
             res->tokens      = std::move(slot.generated_tokens);
