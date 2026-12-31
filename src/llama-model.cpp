@@ -2331,6 +2331,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         // only build_lora_mm/build_lora_mm_id apply the transform: refuse archs and tensor kinds that can skip them
         switch (arch) {
             case LLM_ARCH_MUSE_GLIMMER:
+            case LLM_ARCH_DFLASH:
             case LLM_ARCH_LFM3:
             case LLM_ARCH_LLAMA:
             case LLM_ARCH_QWEN3:
@@ -2348,7 +2349,7 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
 
         // a folded weight W_f = W*D*H is the weight W with the +1/-1 signs D and the normalized block Hadamard H folded in
         // H*H = I and D*D = I, so W*x = W_f*(H*(D*x)): the graph applies D, then H, to the matmul input
-        const auto is_foldable_weight = [](const std::string & name) {
+        const auto is_foldable_weight = [this](const std::string & name) {
             static const char * kinds[] = {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_qkv_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
@@ -2356,8 +2357,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
+                "attn_conv_proj", "ffn_conv_proj", // DFlash
             };
-            if (name == "output.weight") {
+            if (name == "output.weight" || (arch == LLM_ARCH_DFLASH && (name == "fc.weight" || name == "selector_hidden.weight"))) {
                 return true; // the output head is built through build_lora_mm in every arch
             }
             if (name.compare(0, 4, "blk.") != 0) {
@@ -2395,7 +2397,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         ml.get_arr(LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, inverse_names, false);
         for (const auto & name : inverse_names) {
             // the graph applies the inverse only after the token-embedding lookup, other latent tables stay rotated
-            if (name != "token_embd.weight") {
+            const bool selector = arch == LLM_ARCH_DFLASH && (name == "selector_predecessor.weight" || name == "selector_successor.weight");
+            if (name != "token_embd.weight" && !selector) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not a verified inverse-after-lookup table", name.c_str()));
             }

@@ -470,7 +470,7 @@ struct test_get_rows : public test_case {
                 // rows
                 std::vector<int> data(ggml_nelements(t));
                 for (size_t i = 0; i < data.size(); i++) {
-                    if (type >= GGML_TYPE_XE_T2 && type <= GGML_TYPE_XE_P6) {
+                    if (type >= GGML_TYPE_XE_T2 && type <= GGML_TYPE_XE_P3) {
                         data[i] = i % 4 == 0 ? 0 : i % 4 == 1 ? m - 1 : (int) ((i * 13) % m);
                     } else {
                         data[i] = rand() % m;
@@ -4135,7 +4135,7 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
-    for (ggml_type type : {GGML_TYPE_XE_T2, GGML_TYPE_XE_T3, GGML_TYPE_XE_T4, GGML_TYPE_XE_P4, GGML_TYPE_XE_P5, GGML_TYPE_XE_P6}) {
+    for (ggml_type type : {GGML_TYPE_XE_T2, GGML_TYPE_XE_T3, GGML_TYPE_XE_T4, GGML_TYPE_XE_P4, GGML_TYPE_XE_P5, GGML_TYPE_XE_P6, GGML_TYPE_XE_P3}) {
         test_cases.emplace_back(new test_get_rows(type, 3*256, 37, 7));
         test_cases.emplace_back(new test_get_rows(type,  6656, 19, 8));
     }

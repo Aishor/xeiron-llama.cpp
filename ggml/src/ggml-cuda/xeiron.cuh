@@ -4,7 +4,7 @@
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 inline bool ggml_cuda_is_xeiron(ggml_type type) {
-    return type >= GGML_TYPE_XE_T2 && type <= GGML_TYPE_XE_P6;
+    return type >= GGML_TYPE_XE_T2 && type <= GGML_TYPE_XE_P3;
 }
 
 void ggml_cuda_xeiron_transfer(const ggml_tensor * t, const void * src, void * dst, size_t offset, size_t size,

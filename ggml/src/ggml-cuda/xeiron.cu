@@ -133,7 +133,8 @@ void ggml_cuda_xeiron_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph * gra
         if (!table) {
             const float * points = ggml_xeiron_points(type);
             GGML_ASSERT(points);
-            const size_t entries = type == GGML_TYPE_XE_T2 || type == GGML_TYPE_XE_P4 ? 256 :
+            const size_t entries = type == GGML_TYPE_XE_P3 ? 64 :
+                                   type == GGML_TYPE_XE_T2 || type == GGML_TYPE_XE_P4 ? 256 :
                                    type == GGML_TYPE_XE_P5 ? 1024 : 4096;
             // The FP32 reference points are followed by packed int8 pairs and their scale.
             CUDA_CHECK(cudaMalloc(&table, entries*(sizeof(float2) + sizeof(uint16_t)) + sizeof(float)));
@@ -507,6 +508,208 @@ __global__ static void xe_gemm(const int * weights, const float * ws, const half
 #endif
 }
 
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
+// GEMM for 5-16 tokens. Weights are staged in shared memory with cp.async and decoded per ring, so one m16n8k32 MMA covers one scale interval.
+// The integer result starts at 0x4B400000 (12582912.0f), which turns the conversion to float into a subtraction folded in the FMA.
+__device__ __forceinline__ void xe_tc_copy16(void* s, const void* g)
+{
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((uint32_t) __cvta_generic_to_shared(s)), "l"(g) : "memory");
+}
+__device__ __forceinline__ void xe_tc_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
+template <int N> __device__ __forceinline__ void xe_tc_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory"); }
+
+#define XE_TC_BIAS 0x4B400000
+__device__ __forceinline__ void xe_tc_mma(float (&f)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1)
+{
+    int d0 = XE_TC_BIAS, d1 = XE_TC_BIAS, d2 = XE_TC_BIAS, d3 = XE_TC_BIAS;
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                 : "+r"(d0), "+r"(d1), "+r"(d2), "+r"(d3) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    f[0] = __int_as_float(d0); f[1] = __int_as_float(d1); f[2] = __int_as_float(d2); f[3] = __int_as_float(d3);
+}
+
+#endif
+
+template <int PASSES>
+__global__ static void xe_quant_tc(const float * x, int8_t * xq, float * xs, int k, int n)
+{
+    const int b = blockIdx.x, t = threadIdx.x, tok = blockIdx.y, nb = k >> 8, w = t >> 5;
+    if (b >= nb) return;
+    const size_t base = (size_t) tok * k + (size_t) b * 256;
+    float v = (tok < n) ? x[base + t] : 0.0f;
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) {
+        a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    }
+    const float scale_x = fmaxf(a, 1e-30f) / 127.0f;
+    const float q = fminf(fmaxf(rintf(v / scale_x), -127.0f), 127.0f);
+    const int kk = t & 63;
+    xq[base + (t & ~63) + ((kk >> 2) & 3) * 16 + (kk >> 5) * 8 + ((kk >> 4) & 1) * 4 + (kk & 3)] = (int8_t) q;
+    const int slot = ((tok & 7) >> 1) * 2 * PASSES + (tok >> 3) * 2 + (tok & 1);
+    if ((t & 31) == 0) xs[((size_t) b * 8 + w) * 8 * PASSES + slot] = scale_x;
+}
+
+template <class block, int PASSES, int WR, int WK>
+__global__ static void xe_gemm_tc(xe_sections sec, const int8_t * xq, const float * xs, const uint16_t * table, float * y, int k, int m, int n)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int B = block::depth, L = B == 2 ? 8 : 12, K = 2 * B, BY = 32 * B, ROW = BY + 16, T8 = 8 * PASSES, NST = 2;
+    constexpr uint32_t M = ((1u << L) - 1) << 1;
+    static_assert(WK == 2 || WK == 4, "sums are split in quarters");
+    static_assert(PASSES == 1 || PASSES == 2, "PASSES = 1 or 2");
+    static_assert(!block::polar, "trellis only");
+    __shared__ __align__(16) uint8_t W[WR * WK][NST][16 * ROW];
+    __shared__ __align__(16) uint32_t lut[(1 << L) / 2];
+    __shared__ float part[WR][WK][16][T8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3, wr = warp % WR, kp = warp / WR, nblk = k >> 8;
+    uint8_t* const stage = W[warp][0];
+    for (int i = lane; i < NST * 16; i += 32) *reinterpret_cast<uint4*>(stage + i * ROW) = make_uint4(0u, 0u, 0u, 0u);
+    xe_load_lut<block>(reinterpret_cast<uint16_t *>(lut), table);
+    const float scale = *reinterpret_cast<const float *>(table + block::entries);
+    const size_t first = size_t(sec.first);
+
+    const int finA = 4 * B * (c + 1), eA = finA >> 3, eB = (finA + 16 * B) >> 3, tr = 8 * (eA + 1) - finA;
+    constexpr int V = L + K, OVERLAP = B <= 3;
+    const int w0 = L > K || B < 5 ? (c ? 0 : -1) : (finA - V) >> 5, wB = B <= 4 ? w0 + (OVERLAP ? 1 : 2) : (finA + 16 * B - V) >> 5;
+    uint32_t selA = 0, selB = 0;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) { selA |= (uint32_t) max(0, min(eA - i - 4 * w0, 7)) << (4 * i); selB |= (uint32_t) max(0, min(eB - i - 4 * wB, 7)) << (4 * i); }
+    const int s1 = tr + K - 1, s2 = tr - 1;
+    uint32_t de[B], a[B];
+    #pragma unroll
+    for (int r = 0; r < B; ++r) { const int i = 32 * r + lane, f = i / (2 * B), s = i % (2 * B); de[r] = (uint32_t) (f * nblk * BY + s * 16); a[r] = (uint32_t) (f * ROW + 16 + s * 16); }
+    const int j0 = kp * nblk / WK, j1 = (kp + 1) * nblk / WK, middle = WK == 2 ? (2 * kp + 1) * nblk / 4 : -1;
+
+    struct Head { float g0, g1; uint32_t s0, s1; };
+    struct Input { uint4 x[PASSES]; float4 s[2]; };
+
+    for (int u = blockIdx.x; u * WR * 16 < m; u += gridDim.x) {
+        const int row0 = (u * WR + wr) * 16;
+        const bool active = row0 < m;
+        float acc[PASSES][4], before[PASSES][4];
+        #pragma unroll
+        for (int p = 0; p < PASSES; ++p)
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) acc[p][i] = before[p][i] = 0.0f;
+        if (active && j0 < j1) {
+            const uint8_t* base = sec.codes + (first + (size_t) row0 * nblk) * BY;
+            auto fetch = [&] (int st, int j) {
+                if (j < j1) {
+                    #pragma unroll
+                    for (int r = 0; r < B; ++r) xe_tc_copy16(stage + st * (16 * ROW) + a[r], base + (de[r] + (uint32_t) (j * BY)));
+                }
+                xe_tc_commit();
+            };
+            const half* pg = sec.gravity + first + (size_t) (row0 + g) * nblk;
+            const uint32_t* pn = reinterpret_cast<const uint32_t*>(sec.rings) + first + (size_t) (row0 + g) * nblk;
+            auto head = [&] (Head& h, int j) { h.g0 = __half2float(pg[j]); h.g1 = __half2float(pg[8 * nblk + j]); h.s0 = __ldg(pn + j); h.s1 = __ldg(pn + 8 * nblk + j); };
+            const uint4* px = reinterpret_cast<const uint4*>(xq + (size_t) g * k + (size_t) j0 * 256) + c;
+            const float* ps = xs + ((size_t) j0 * 8 * 4 + c) * (2 * PASSES);
+            auto input = [&] (Input& e) {
+                e.x[0] = __ldg(px);
+                if constexpr (PASSES == 2) { e.x[1] = __ldg(px + k / 2); e.s[0] = __ldg(reinterpret_cast<const float4*>(ps)); e.s[1] = __ldg(reinterpret_cast<const float4*>(ps + 16)); }
+                else { const float2 p = __ldg(reinterpret_cast<const float2*>(ps)), q = __ldg(reinterpret_cast<const float2*>(ps + 8)); e.s[0] = make_float4(p.x, p.y, 0.f, 0.f); e.s[1] = make_float4(q.x, q.y, 0.f, 0.f); }
+                px += 4; ps += 16 * PASSES;
+            };
+            #pragma unroll
+            for (int i = 0; i < NST - 1; ++i) fetch(i, j0 + i);
+            Head h, h2; Input e, e2;
+            head(h2, j0); input(e2);
+            int st = 0;
+            #pragma unroll 1
+            for (int j = j0; j < j1; ++j) {
+                if (WK == 2 && j == middle) {
+                    #pragma unroll
+                    for (int p = 0; p < PASSES; ++p)
+                        #pragma unroll
+                        for (int i = 0; i < 4; ++i) { before[p][i] = acc[p][i]; acc[p][i] = 0.0f; }
+                }
+                int next = st + NST - 1; if (next >= NST) next -= NST;
+                fetch(next, j + NST - 1);
+                h = h2;
+                if (j + 1 < j1) head(h2, j + 1);
+                xe_tc_wait<NST - 1>();
+                __syncwarp();
+                const uint32_t* fw = reinterpret_cast<const uint32_t*>(stage + st * (16 * ROW) + g * ROW + 16) + w0;
+                const float m0 = -0.9375f * h.g0, m1 = -0.9375f * h.g1;
+                #pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    e = e2;
+                    if (p < 3 || j + 1 < j1) input(e2);
+                    #pragma unroll
+                    for (int s = 0; s < 2; ++s) {
+                        const int sb = 2 * p + s;
+                        uint32_t w[4];
+                        #pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            const uint32_t* q = fw + r * (2 * ROW) + sb * B;
+                            const uint32_t* z = B <= 4 ? q + 2 : q + (wB - w0);
+                            const uint32_t u0 = q[0], u1 = q[1], u2 = z[0], u3 = OVERLAP ? 0u : z[1];
+                            const uint32_t vA = __byte_perm(u0, u1, selA), vB = OVERLAP ? __byte_perm(u1, u2, selB) : __byte_perm(u2, u3, selB);
+                            const uint8_t* l = reinterpret_cast<const uint8_t*>(lut);
+                            w[r] = __byte_perm(*reinterpret_cast<const uint16_t*>(l + ((vA >> s1) & M)), *reinterpret_cast<const uint16_t*>(l + ((vA >> s2) & M)), 0x5410);
+                            w[2 + r] = __byte_perm(*reinterpret_cast<const uint16_t*>(l + ((vB >> s1) & M)), *reinterpret_cast<const uint16_t*>(l + ((vB >> s2) & M)), 0x5410);
+                        }
+                        const uint32_t n0 = 4 * sb <= 19 ? h.s0 << (19 - 4 * sb < 0 ? 0 : 19 - 4 * sb) : h.s0 >> (4 * sb - 19 < 0 ? 0 : 4 * sb - 19);
+                        const uint32_t n1 = 4 * sb <= 19 ? h.s1 << (19 - 4 * sb < 0 ? 0 : 19 - 4 * sb) : h.s1 >> (4 * sb - 19 < 0 ? 0 : 4 * sb - 19);
+                        const float g0 = fmaf(h.g0, __uint_as_float((n0 & 0x780000u) | 0x3F800000u), m0), g1 = fmaf(h.g1, __uint_as_float((n1 & 0x780000u) | 0x3F800000u), m1);
+                        const float r0 = g0 * -12582912.0f, r1 = g1 * -12582912.0f;
+                        #pragma unroll
+                        for (int q = 0; q < PASSES; ++q) {
+                            float f[4];
+                            xe_tc_mma(f, w[0], w[1], w[2], w[3], s ? e.x[q].z : e.x[q].x, s ? e.x[q].w : e.x[q].y);
+                            const float d0 = q ? e.s[s].z : e.s[s].x, d1 = q ? e.s[s].w : e.s[s].y;
+                            acc[q][0] = fmaf(fmaf(f[0], g0, r0), d0, acc[q][0]); acc[q][1] = fmaf(fmaf(f[1], g0, r0), d1, acc[q][1]);
+                            acc[q][2] = fmaf(fmaf(f[2], g1, r1), d0, acc[q][2]); acc[q][3] = fmaf(fmaf(f[3], g1, r1), d1, acc[q][3]);
+                        }
+                    }
+                }
+                __syncwarp();
+                if (++st == NST) st = 0;
+            }
+            xe_tc_wait<0>();
+        }
+        {
+            #pragma unroll
+            for (int q = 0; q < PASSES; ++q)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) { if (WK == 2) acc[q][i] = before[q][i] + acc[q][i]; part[wr][kp][g + 8 * (i >> 1)][8 * q + 2 * c + (i & 1)] = acc[q][i]; }
+            __syncthreads();
+        }
+        if (active && kp == 0) {
+            #pragma unroll
+            for (int q = 0; q < PASSES; ++q)
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int f = g + 8 * (i >> 1), t = 8 * q + 2 * c + (i & 1);
+                    float v = acc[q][i] + part[wr][1][f][t];
+                    if (WK == 4) v += part[wr][2][f][t] + part[wr][3][f][t];
+                    v *= scale;
+                    if (t < n) y[(size_t) t * m + row0 + f] = v;
+                }
+        }
+        __syncthreads();
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
+// Grids measured on an RTX 5070 Ti: split the input when the matrix is wide, share the table across two row groups when it is not.
+template<class block, int passes>
+void launch_tc(ggml_backend_cuda_context & ctx, xe_sections w, const float * x, const uint16_t * table, float * y, int k, int m, int n) {
+    const auto stream = ctx.stream();
+    const int tokens = 8*passes;
+    const int sm = ggml_cuda_info().devices[ctx.device].nsm;
+    ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), size_t(tokens)*k);
+    ggml_cuda_pool_alloc<float> xs(ctx.pool(), size_t(tokens)*k/32);
+    xe_quant_tc<passes><<<dim3(k/256, tokens), 256, 0, stream>>>(x, xq.get(), xs.get(), k, n);
+    if (passes == 2 ? m >= 6656 : m < 2*k) {
+        xe_gemm_tc<block, passes, 1, 4><<<std::min(sm*6, m/16), 128, 0, stream>>>(w, xq.get(), xs.get(), table, y, k, m, n);
+    } else {
+        xe_gemm_tc<block, passes, 2, 2><<<std::min(sm*4, (m/16 + 1)/2), 128, 0, stream>>>(w, xq.get(), xs.get(), table, y, k, m, n);
+    }
+}
+
 template<class block>
 void launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const auto * a = dst->src[0];
@@ -524,6 +727,17 @@ void launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         xe_rows<block><<<unsigned((int64_t(n)*(k/256) + warps - 1)/warps), threads, 0, stream>>>(w, ids, y, table, n, m, k/256);
     } else if (!xe_reference() && (n <= 16 || ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc))) {
         const auto * packed = reinterpret_cast<const uint16_t *>(table + block::entries);
+        if constexpr (!block::polar) {
+            if (n > 5 && n <= 16 && m % 16 == 0 && ampere_mma_available(ggml_cuda_info().devices[ctx.device].cc)) {
+                const auto * x = static_cast<const float *>(b->data);
+                if (n <= 8) {
+                    launch_tc<block, 1>(ctx, w, x, packed, y, k, m, n);
+                } else {
+                    launch_tc<block, 2>(ctx, w, x, packed, y, k, m, n);
+                }
+                return;
+            }
+        }
         const size_t count = size_t(n)*k;
         ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), count);
         ggml_cuda_pool_alloc<float> scales(ctx.pool(), count/32*(block::polar ? 2 : 1));
@@ -592,6 +806,7 @@ void ggml_cuda_xeiron(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         case GGML_TYPE_XE_T2: launch<xe_block<2, false>>(ctx, dst); break;
         case GGML_TYPE_XE_T3: launch<xe_block<3, false>>(ctx, dst); break;
         case GGML_TYPE_XE_T4: launch<xe_block<4, false>>(ctx, dst); break;
+        case GGML_TYPE_XE_P3: launch<xe_block<3, true>>(ctx, dst); break;
         case GGML_TYPE_XE_P4: launch<xe_block<4, true>>(ctx, dst); break;
         case GGML_TYPE_XE_P5: launch<xe_block<5, true>>(ctx, dst); break;
         case GGML_TYPE_XE_P6: launch<xe_block<6, true>>(ctx, dst); break;

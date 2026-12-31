@@ -646,6 +646,7 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     [GGML_TYPE_XE_P4] = { .type_name = "xe_p4", .blck_size = 256, .type_size = 136, .is_quantized = true, .to_float = ggml_xeiron_decode_p4 },
     [GGML_TYPE_XE_P5] = { .type_name = "xe_p5", .blck_size = 256, .type_size = 168, .is_quantized = true, .to_float = ggml_xeiron_decode_p5 },
     [GGML_TYPE_XE_P6] = { .type_name = "xe_p6", .blck_size = 256, .type_size = 200, .is_quantized = true, .to_float = ggml_xeiron_decode_p6 },
+    [GGML_TYPE_XE_P3] = { .type_name = "xe_p3", .blck_size = 256, .type_size = 104, .is_quantized = true, .to_float = ggml_xeiron_decode_p3 },
     [GGML_TYPE_I8] = {
         .type_name                = "i8",
         .blck_size                = 1,

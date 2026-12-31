@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "../src/llama-xeiron.h"
 
 #include "common.h"
 #include "ggml.h"
@@ -3107,7 +3108,14 @@ std::vector<common_speculative_type> common_speculative_types_from_gguf(const st
         /* .ctx      = */ nullptr,
     };
 
-    gguf_context_ptr gguf_ctx(gguf_init_from_file(path.c_str(), gguf_params));
+    gguf_context_ptr gguf_ctx;
+    try {
+        auto xe = llama_xeiron_open(path.c_str());
+        gguf_ctx.reset(xe ? xe->meta.release() : gguf_init_from_file(path.c_str(), gguf_params));
+    } catch (const std::exception & e) {
+        LOG_ERR("%s: %s\n", __func__, e.what());
+        return {};
+    }
     if (!gguf_ctx) {
         return {};
     }

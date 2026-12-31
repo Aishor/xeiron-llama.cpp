@@ -159,10 +159,11 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         const int64_t n_pred = pred_ids->ne[0] / (n_pos * n_blocks);
 
         ggml_tensor * successor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks)),
+                g.build_hadamard_rows(model.dflash_selector_next,
+                    ggml_get_rows(ctx0, model.dflash_selector_next, ggml_reshape_1d(ctx0, cand_run, top_k * n_pos * n_blocks))),
                 rank, top_k, n_pos, n_blocks);
         ggml_tensor * predecessor = ggml_reshape_4d(ctx0,
-                ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids),
+                g.build_hadamard_rows(model.dflash_selector_prev, ggml_get_rows(ctx0, model.dflash_selector_prev, pred_ids)),
                 rank, n_pred, n_pos, n_blocks);
 
         ggml_tensor * gate_bcast = ggml_reshape_4d(ctx0, gate_run, rank, 1, n_pos, n_blocks);

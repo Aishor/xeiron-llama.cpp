@@ -1880,6 +1880,20 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     return x;
 }
 
+ggml_tensor * llm_graph_context::build_hadamard_rows(
+          ggml_tensor * w,
+          ggml_tensor * cur) const {
+    if (hdmd) {
+        if (const auto it = hdmd->inv.find(w); it != hdmd->inv.end()) {
+            cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
+            if (it->second.signs) {
+                cur = ggml_mul(ctx0, cur, it->second.signs);
+            }
+        }
+    }
+    return cur;
+}
+
 static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml_tensor * pos, const llama_hparams & hparams, const llama_rope_params & rp) {
     if (rp.n_rot == 0) {
         return cur;

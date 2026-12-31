@@ -125,6 +125,7 @@ const float * ggml_xeiron_points(ggml_type type) {
             auto & table = tables[type - GGML_TYPE_XE_T2];
             return table.ready.load() ? table.points : nullptr;
         }
+        case GGML_TYPE_XE_P3: { static const polar<3> p; return p.points; }
         case GGML_TYPE_XE_P4: { static const polar<4> p; return p.points; }
         case GGML_TYPE_XE_P5: { static const polar<5> p; return p.points; }
         case GGML_TYPE_XE_P6: { static const polar<6> p; return p.points; }
@@ -147,3 +148,4 @@ GGML_XEIRON_DEFINE(t4, GGML_TYPE_XE_T4, 4)
 GGML_XEIRON_DEFINE(p4, GGML_TYPE_XE_P4, 4)
 GGML_XEIRON_DEFINE(p5, GGML_TYPE_XE_P5, 5)
 GGML_XEIRON_DEFINE(p6, GGML_TYPE_XE_P6, 6)
+GGML_XEIRON_DEFINE(p3, GGML_TYPE_XE_P3, 3)

@@ -867,6 +867,7 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_XE_T4:
             case GGML_TYPE_XE_P4:
             case GGML_TYPE_XE_P5:
+            case GGML_TYPE_XE_P3:
             case GGML_TYPE_XE_P6: ftype = LLAMA_FTYPE_GUESSED; break;
             case GGML_TYPE_F32:     ftype = LLAMA_FTYPE_ALL_F32;        break;
             case GGML_TYPE_F16:     ftype = LLAMA_FTYPE_MOSTLY_F16;     break;

@@ -197,3 +197,94 @@ void llama_xeiron_metadata(gguf_context * ctx, const nlohmann::json & toc) {
     gguf_set_val_f32(ctx, "muse-glimmer.logit_scale", positive(config, "output_multiplier"));
     set_vocab(ctx, files, config);
 }
+
+void llama_xeiron_draft_metadata(gguf_context * ctx, const nlohmann::json & toc) {
+    if (!toc.contains("cuantizacion") || !toc.at("cuantizacion").contains("dflash_integrada") ||
+        !toc.at("cuantizacion").at("dflash_integrada").contains("config")) {
+        throw std::runtime_error("XEIRON: missing dflash_integrada configuration");
+    }
+    const auto & files = toc.at("arch").at("custom").at("config_files");
+    const auto root = json::parse(text(files.at("config.json")));
+    const auto & text_config = root.at("text_config");
+    const auto & config = toc.at("cuantizacion").at("dflash_integrada").at("config");
+    if (!config.contains("architectures") || !config.at("architectures").is_array() ||
+        config.at("architectures").size() != 1 || config.at("architectures").at(0) != "DFlash2DraftModel") {
+        throw std::runtime_error("XEIRON: expected a DFlash2DraftModel draft model");
+    }
+    if (config.at("hidden_size") != text_config.at("hidden_size") ||
+        config.at("vocab_size") != text_config.at("vocab_size")) {
+        throw std::runtime_error("XEIRON: draft hidden_size or vocab_size does not match the main model");
+    }
+    if (!config.contains("dflash_config")) {
+        throw std::runtime_error("XEIRON: missing dflash_config in draft configuration");
+    }
+    const auto & dflash_config = config.at("dflash_config");
+
+    const uint32_t n_layer   = bounded(config.at("num_hidden_layers"), "num_hidden_layers", LLAMA_MAX_LAYERS);
+    const uint32_t n_ctx     = bounded(config.at("max_position_embeddings"), "max_position_embeddings", 1 << 24);
+    const uint32_t n_head    = bounded(config.at("num_attention_heads"), "num_attention_heads", 512);
+    const uint32_t n_head_kv = bounded(config.at("num_key_value_heads"), "num_key_value_heads", n_head);
+    const uint32_t head_dim  = bounded(config.at("head_dim"), "head_dim", 512);
+    const uint32_t embd      = bounded(config.at("hidden_size"), "hidden_size", 1 << 16);
+    const uint32_t ff        = bounded(config.at("intermediate_size"), "intermediate_size", 1 << 18);
+    const uint32_t vocab     = bounded(config.at("vocab_size"), "vocab_size", 1 << 20);
+    if (head_dim % 2 || n_head % n_head_kv) {
+        throw std::runtime_error("XEIRON: inconsistent draft attention configuration");
+    }
+    if (!config.at("is_causal").is_boolean()) {
+        throw std::runtime_error("XEIRON: invalid is_causal");
+    }
+    bool use_sliding_window = false;
+    if (config.contains("use_sliding_window")) {
+        if (!config.at("use_sliding_window").is_boolean()) {
+            throw std::runtime_error("XEIRON: invalid use_sliding_window");
+        }
+        use_sliding_window = config.at("use_sliding_window").get<bool>();
+    }
+
+    gguf_set_val_str(ctx, "general.architecture", "dflash");
+    gguf_set_val_u32(ctx, "dflash.block_count", n_layer);
+    gguf_set_val_u32(ctx, "dflash.context_length", n_ctx);
+    gguf_set_val_u32(ctx, "dflash.embedding_length", embd);
+    gguf_set_val_u32(ctx, "dflash.feed_forward_length", ff);
+    gguf_set_val_u32(ctx, "dflash.attention.head_count", n_head);
+    gguf_set_val_u32(ctx, "dflash.attention.head_count_kv", n_head_kv);
+    gguf_set_val_u32(ctx, "dflash.attention.key_length", head_dim);
+    gguf_set_val_u32(ctx, "dflash.attention.value_length", head_dim);
+    gguf_set_val_f32(ctx, "dflash.attention.layer_norm_rms_epsilon", positive(config, "rms_norm_eps"));
+    gguf_set_val_f32(ctx, "dflash.rope.freq_base", positive(config.at("rope_parameters"), "rope_theta"));
+    gguf_set_val_bool(ctx, "dflash.attention.causal", config.at("is_causal").get<bool>());
+    if (use_sliding_window) {
+        gguf_set_val_u32(ctx, "dflash.attention.sliding_window", bounded(config.at("sliding_window"), "sliding_window", n_ctx));
+        const auto & layers = config.at("layer_types");
+        if (!layers.is_array() || layers.size() != n_layer) {
+            throw std::runtime_error("XEIRON: inconsistent draft layer_types");
+        }
+        std::vector<int8_t> pattern;
+        pattern.reserve(layers.size());
+        for (const auto & layer : layers) {
+            if (layer != "sliding_attention" && layer != "full_attention") {
+                throw std::runtime_error("XEIRON: unknown draft attention layer type");
+            }
+            pattern.push_back(layer == "sliding_attention");
+        }
+        gguf_set_arr_data(ctx, "dflash.attention.sliding_window_pattern", GGUF_TYPE_BOOL, pattern.data(), pattern.size());
+    }
+    gguf_set_val_u32(ctx, "dflash.block_size", bounded(dflash_config.at("block_size"), "block_size", 1 << 16));
+    gguf_set_val_u32(ctx, "dflash.conv_kernel_size", bounded(dflash_config.at("conv_kernel_size"), "conv_kernel_size", 1 << 16));
+    gguf_set_val_u32(ctx, "dflash.conv_group_size", bounded(dflash_config.at("conv_group_size"), "conv_group_size", 1 << 16));
+    gguf_set_val_u32(ctx, "dflash.selector_rank", bounded(dflash_config.at("selector_rank"), "selector_rank", 1 << 16));
+    gguf_set_val_u32(ctx, "dflash.selector_top_k", bounded(dflash_config.at("selector_top_k"), "selector_top_k", 1 << 16));
+    const auto & target_ids = dflash_config.at("target_layer_ids");
+    if (!target_ids.is_array() || target_ids.empty()) {
+        throw std::runtime_error("XEIRON: invalid target_layer_ids");
+    }
+    std::vector<int32_t> target_layers;
+    target_layers.reserve(target_ids.size());
+    for (const auto & id : target_ids) {
+        target_layers.push_back(int32_t(bounded(id, "target_layer_id", 1 << 20, 0) + 1));
+    }
+    gguf_set_arr_data(ctx, "dflash.target_layers", GGUF_TYPE_INT32, target_layers.data(), target_layers.size());
+    gguf_set_val_u32(ctx, "tokenizer.ggml.mask_token_id", bounded(dflash_config.at("mask_token_id"), "mask_token_id", vocab - 1, 0));
+    set_vocab(ctx, files, text_config);
+}

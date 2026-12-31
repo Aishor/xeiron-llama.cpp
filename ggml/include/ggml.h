@@ -267,7 +267,8 @@ extern "C" {
         GGML_TYPE_XE_P4   = 147,
         GGML_TYPE_XE_P5   = 148,
         GGML_TYPE_XE_P6   = 149,
-        GGML_TYPE_COUNT   = 150,
+        GGML_TYPE_XE_P3   = 150,
+        GGML_TYPE_COUNT   = 151,
     };
 
     // [TAG_GGML_PREC]

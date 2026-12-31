@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <unordered_set>
 
 using json = nlohmann::json;
 
@@ -43,6 +44,106 @@ static std::vector<int8_t> decode_points(const std::string & encoded, size_t byt
     return points;
 }
 
+struct xeiron_format {
+    ggml_type type;
+    int bits;
+    bool center;
+};
+
+static void write_hadamard_metadata(gguf_context * meta, const std::vector<std::string> & rotated, const std::vector<std::string> & inverse) {
+    if (rotated.empty() && inverse.empty()) {
+        return;
+    }
+    gguf_set_val_u32(meta, "prism.hadamard.version", 1);
+    gguf_set_val_u32(meta, "prism.hadamard.block_size", 64);
+    gguf_set_val_str(meta, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+    gguf_set_val_str(meta, "prism.hadamard.axis", "input-last-dimension");
+    gguf_set_val_str(meta, "prism.hadamard.sign_mode", "identity");
+    if (!rotated.empty()) {
+        std::vector<const char *> names;
+        names.reserve(rotated.size());
+        for (const auto & name : rotated) {
+            names.push_back(name.c_str());
+        }
+        gguf_set_arr_str(meta, "prism.hadamard.weight_names", names.data(), names.size());
+    }
+    if (!inverse.empty()) {
+        std::vector<const char *> names;
+        names.reserve(inverse.size());
+        for (const auto & name : inverse) {
+            names.push_back(name.c_str());
+        }
+        gguf_set_arr_str(meta, "prism.hadamard.inverse_weight_names", names.data(), names.size());
+    }
+}
+
+static void add_quantized_tensor(llama_xeiron & xe, const json & toc, const json & entries, size_t base,
+        const std::string & src, const std::string & dst, int cols, int rows, int head_dim, bool permute,
+        bool inverse_hadamard, bool require_hadamard,
+        std::vector<std::string> & rotated, std::vector<std::string> & inverse_rotated) {
+    // The draft codebooks have no .weight suffix.
+    const auto & e = entries.at(entries.contains(src) ? src : src + ".weight");
+    const auto & shape = e.at("shape");
+    const std::string name = dst + ".weight";
+    const std::string error = "XEIRON: invalid shape or sections for " + src;
+    llama_xeiron_weight w{};
+    w.offset = base + e.at("offset").get<size_t>();
+
+    static const std::map<std::string, xeiron_format> formats = {
+        { "clifford_polar_w2a_enr8_sc_sub8",  { GGML_TYPE_XE_T2, 2, false } },
+        { "clifford_polar_w3a_enr12_sc_sub8", { GGML_TYPE_XE_T3, 3, false } },
+        { "clifford_polar_w4_enr12_sc_sub8",  { GGML_TYPE_XE_T4, 4, false } },
+        { "clifford_polar_w4_sub8",           { GGML_TYPE_XE_P4, 4, true } },
+        { "clifford_polar_w5a_sub8",          { GGML_TYPE_XE_P5, 5, true } },
+        { "clifford_polar_w6_sub8",           { GGML_TYPE_XE_P6, 6, true } },
+        { "clifford_polar_w3a_sub8",          { GGML_TYPE_XE_P3, 3, true } },
+    };
+    auto it = formats.find(e.at("quant_fmt").get<std::string>());
+    if (it == formats.end()) {
+        throw std::runtime_error("XEIRON: unsupported weight format for " + src);
+    }
+    const auto type = it->second.type;
+    w.bits = it->second.bits;
+    w.center = it->second.center;
+    w.head_dim = permute ? head_dim : 0;
+    const size_t blocks = size_t(cols/256)*rows;
+    if (!rows || cols % 256 || shape != json::array({rows, cols}) || e.at("bits") != w.bits ||
+            e.at("block_size") != 256 || e.at("pad_len") != 0 || e.at("is_passthrough") != false ||
+            e.at("len_packed") != blocks*32*w.bits || e.at("len_radii") != blocks*4 ||
+            e.at("len_centers") != (w.center ? blocks*2 : 0) || e.at("len_gravity") != blocks*2 ||
+            e.contains("disposicion") || (e.contains("act_scale_offset") && !e.at("act_scale_offset").is_null()) ||
+            e.at("act_scale_len") != 0 || e.at("length") != blocks*ggml_type_size(type)) {
+        throw std::runtime_error(error);
+    }
+    if (!w.center && !xe.tables.count(type)) {
+        const auto & table = toc.at("enrejado").at(std::to_string(w.bits));
+        const int l = w.bits == 2 ? 8 : 12;
+        const float scale = table.at("escala");
+        if (!table.at("escala").is_number() || table.at("L") != l || !(scale > 0) || !std::isfinite(scale)) {
+            throw std::runtime_error("XEIRON: invalid trellis parameters for " + src);
+        }
+        xe.tables[type] = {decode_points(table.at("puntos_int8_base64"), size_t(2) << l), scale};
+    }
+    if (require_hadamard) {
+        if (e.at("hadamard_group") != 64) {
+            throw std::runtime_error("XEIRON: unsupported Hadamard group for " + src);
+        }
+        if (inverse_hadamard) {
+            inverse_rotated.push_back(name);
+        } else {
+            rotated.push_back(name);
+        }
+    } else if (e.at("hadamard_group") == 64 && dst.compare(0, 4, "blk.") == 0) {
+        rotated.push_back(name);
+    } else if (e.at("hadamard_group") != 0) {
+        throw std::runtime_error("XEIRON: unsupported Hadamard group for " + src);
+    }
+    auto * t = ggml_new_tensor_2d(xe.ctx.get(), type, cols, rows);
+    ggml_set_name(t, name.c_str());
+    gguf_add_tensor(xe.meta.get(), t);
+    xe.weights.emplace(name, w);
+}
+
 static void read_tensors(llama_xeiron & xe, const json & toc, size_t base) {
     const auto config = json::parse(toc.at("arch").at("custom").at("config_files").at("config.json").get_ref<const std::string &>());
     const auto & h = config.at("text_config");
@@ -63,6 +164,7 @@ static void read_tensors(llama_xeiron & xe, const json & toc, size_t base) {
         throw std::runtime_error("XEIRON: failed to allocate tensor metadata");
     }
     std::vector<std::string> rotated;
+    std::vector<std::string> inverse_rotated;
     auto add = [&](const std::string & name, ggml_type type, int cols, int rows, llama_xeiron_weight w) {
         auto * t = ggml_new_tensor_2d(xe.ctx.get(), type, cols, rows);
         ggml_set_name(t, name.c_str());
@@ -74,7 +176,7 @@ static void read_tensors(llama_xeiron & xe, const json & toc, size_t base) {
         const auto & shape = e.at("shape");
         const std::string name = dst + ".weight";
         const std::string error = "XEIRON: invalid shape or sections for " + src;
-        llama_xeiron_weight w;
+        llama_xeiron_weight w{};
         w.offset = base + e.at("offset").get<size_t>();
         if (e.at("quant_fmt") == "passthrough") {
             if (rows != 0 || shape != json::array({cols}) || e.at("length") != 2*cols || e.at("dtype") != "bfloat16" || e.at("is_passthrough") != true) {
@@ -84,47 +186,7 @@ static void read_tensors(llama_xeiron & xe, const json & toc, size_t base) {
             add(name, GGML_TYPE_F32, cols, 1, w);
             return;
         }
-
-        static const std::map<std::string, std::pair<ggml_type, int>> formats = {
-            { "clifford_polar_w2a_enr8_sc_sub8",  { GGML_TYPE_XE_T2, 2 } },
-            { "clifford_polar_w3a_enr12_sc_sub8", { GGML_TYPE_XE_T3, 3 } },
-            { "clifford_polar_w4_enr12_sc_sub8",  { GGML_TYPE_XE_T4, 4 } },
-            { "clifford_polar_w4_sub8",           { GGML_TYPE_XE_P4, 4 } },
-            { "clifford_polar_w5a_sub8",          { GGML_TYPE_XE_P5, 5 } },
-            { "clifford_polar_w6_sub8",           { GGML_TYPE_XE_P6, 6 } },
-        };
-        auto it = formats.find(e.at("quant_fmt").get<std::string>());
-        if (it == formats.end()) {
-            throw std::runtime_error("XEIRON: unsupported weight format for " + src);
-        }
-        const auto type = it->second.first;
-        w.bits = it->second.second;
-        w.center = type >= GGML_TYPE_XE_P4;
-        w.head_dim = permute ? hd : 0;
-        const size_t blocks = size_t(cols/256)*rows;
-        if (!rows || cols % 256 || shape != json::array({rows, cols}) || e.at("bits") != w.bits ||
-                e.at("block_size") != 256 || e.at("pad_len") != 0 || e.at("is_passthrough") != false ||
-                e.at("len_packed") != blocks*32*w.bits || e.at("len_radii") != blocks*4 ||
-                e.at("len_centers") != (w.center ? blocks*2 : 0) || e.at("len_gravity") != blocks*2 ||
-                e.contains("disposicion") || (e.contains("act_scale_offset") && !e.at("act_scale_offset").is_null()) ||
-                e.at("act_scale_len") != 0 || e.at("length") != blocks*ggml_type_size(type)) {
-            throw std::runtime_error(error);
-        }
-        if (!w.center && !xe.tables.count(type)) {
-            const auto & table = toc.at("enrejado").at(std::to_string(w.bits));
-            const int l = w.bits == 2 ? 8 : 12;
-            const float scale = table.at("escala");
-            if (!table.at("escala").is_number() || table.at("L") != l || !(scale > 0) || !std::isfinite(scale)) {
-                throw std::runtime_error("XEIRON: invalid trellis parameters for " + src);
-            }
-            xe.tables[type] = {decode_points(table.at("puntos_int8_base64"), size_t(2) << l), scale};
-        }
-        if (e.at("hadamard_group") == 64 && dst.compare(0, 4, "blk.") == 0) {
-            rotated.push_back(name);
-        } else if (e.at("hadamard_group") != 0) {
-            throw std::runtime_error("XEIRON: unsupported Hadamard group for " + src);
-        }
-        add(name, type, cols, rows, w);
+        add_quantized_tensor(xe, toc, entries, base, src, dst, cols, rows, hd, permute, false, false, rotated, inverse_rotated);
     };
 
     read("lm_head", "output", embd, vocab);
@@ -157,27 +219,141 @@ static void read_tensors(llama_xeiron & xe, const json & toc, size_t base) {
         throw std::runtime_error("XEIRON: unexpected text tensors");
     }
     LLAMA_LOG_INFO("XEIRON: skipping %zu visual.* and %zu dflash.* tensors (text only)\n", visual, draft);
-    if (!rotated.empty()) {
-        auto * meta = xe.meta.get();
-        std::vector<const char *> names;
-        for (auto & name : rotated) {
-            names.push_back(name.c_str());
-        }
-        gguf_set_val_u32(meta, "prism.hadamard.version", 1);
-        gguf_set_val_u32(meta, "prism.hadamard.block_size", 64);
-        gguf_set_val_str(meta, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
-        gguf_set_val_str(meta, "prism.hadamard.axis", "input-last-dimension");
-        gguf_set_val_str(meta, "prism.hadamard.sign_mode", "identity");
-        gguf_set_arr_str(meta, "prism.hadamard.weight_names", names.data(), names.size());
+    write_hadamard_metadata(xe.meta.get(), rotated, inverse_rotated);
+}
+
+static void read_draft(llama_xeiron & xe, const json & toc, size_t base) {
+    if (!toc.contains("cuantizacion") || !toc.at("cuantizacion").contains("dflash_integrada") ||
+        !toc.at("cuantizacion").at("dflash_integrada").contains("config")) {
+        throw std::runtime_error("XEIRON: missing dflash_integrada configuration");
     }
+    const auto & config = toc.at("cuantizacion").at("dflash_integrada").at("config");
+    if (!config.contains("dflash_config")) {
+        throw std::runtime_error("XEIRON: missing dflash_config in draft configuration");
+    }
+    const auto & dflash_config = config.at("dflash_config");
+    const int layers = config.at("num_hidden_layers").get<int>();
+    const int embd   = config.at("hidden_size").get<int>();
+    const int ff     = config.at("intermediate_size").get<int>();
+    const int hd     = config.at("head_dim").get<int>();
+    const int q_size = hd*config.at("num_attention_heads").get<int>();
+    const int k_size = hd*config.at("num_key_value_heads").get<int>();
+    const int vocab  = config.at("vocab_size").get<int>();
+    const int kernel = dflash_config.at("conv_kernel_size").get<int>();
+    const int group  = dflash_config.at("conv_group_size").get<int>();
+    const int rank   = dflash_config.at("selector_rank").get<int>();
+    const auto & target_ids = dflash_config.at("target_layer_ids");
+    if (!target_ids.is_array() || target_ids.empty() || !layers || !embd || !ff || !hd || !q_size || !k_size ||
+            !vocab || !kernel || !group || !rank || embd % group) {
+        throw std::runtime_error("XEIRON: invalid draft configuration");
+    }
+    const int n_target = int(target_ids.size());
+    const int conv_rows = 2*kernel*embd/group;
+    const auto & entries = toc.at("entries");
+    xe.ctx.reset(ggml_init({size_t(6 + 15*layers)*ggml_tensor_overhead(), nullptr, true}));
+    if (!xe.ctx) {
+        throw std::runtime_error("XEIRON: failed to allocate tensor metadata");
+    }
+    std::vector<std::string> rotated;
+    std::vector<std::string> inverse_rotated;
+    std::unordered_set<std::string> seen;
+    auto add = [&](const std::string & name, ggml_type type, int cols, int rows, llama_xeiron_weight w) {
+        auto * t = ggml_new_tensor_2d(xe.ctx.get(), type, cols, rows);
+        ggml_set_name(t, name.c_str());
+        gguf_add_tensor(xe.meta.get(), t);
+        xe.weights.emplace(name, w);
+    };
+    auto read_norm = [&](const std::string & src, const std::string & dst, int cols) {
+        const std::string key = src + ".weight";
+        seen.insert(key);
+        const auto & e = entries.at(key);
+        const std::string error = "XEIRON: invalid shape or sections for " + src;
+        if (e.at("quant_fmt") != "passthrough" || e.at("shape") != json::array({cols}) ||
+                e.at("length") != 2*cols || e.at("dtype") != "bfloat16" || e.at("is_passthrough") != true) {
+            throw std::runtime_error(error);
+        }
+        llama_xeiron_weight w{};
+        w.offset = base + e.at("offset").get<size_t>();
+        w.bias = 0.f;
+        add(dst + ".weight", GGML_TYPE_F32, cols, 1, w);
+    };
+    auto read_quantized = [&](const std::string & src, const std::string & dst, int cols, int rows, bool inverse = false) {
+        seen.insert(entries.contains(src) ? src : src + ".weight");
+        add_quantized_tensor(xe, toc, entries, base, src, dst, cols, rows, 0, false, inverse, true, rotated, inverse_rotated);
+    };
+    auto read_base_kernel = [&](const std::string & src, const std::string & dst) {
+        seen.insert(src);
+        const auto & e = entries.at(src);
+        const std::string error = "XEIRON: invalid shape or sections for " + src;
+        if (e.at("quant_fmt") != "passthrough" || e.at("shape") != json::array({2, kernel, embd}) ||
+                e.at("length") != size_t(2)*2*size_t(kernel)*size_t(embd) || e.at("dtype") != "bfloat16" ||
+                e.at("is_passthrough") != true) {
+            throw std::runtime_error(error);
+        }
+        llama_xeiron_weight w{};
+        w.offset = base + e.at("offset").get<size_t>();
+        w.bias = 0.f;
+        auto * t = ggml_new_tensor_3d(xe.ctx.get(), GGML_TYPE_F32, embd, kernel, 2);
+        ggml_set_name(t, dst.c_str());
+        gguf_add_tensor(xe.meta.get(), t);
+        xe.weights.emplace(dst, w);
+    };
+
+    read_quantized("dflash.fc", "fc", n_target*embd, embd);
+    read_norm("dflash.hidden_norm", "enc.output_norm", embd);
+    read_norm("dflash.norm", "output_norm", embd);
+    read_quantized("dflash.candidate_selector.predecessor_codebook", "selector_predecessor", rank, vocab, true);
+    read_quantized("dflash.candidate_selector.successor_codebook", "selector_successor", rank, vocab, true);
+    read_quantized("dflash.candidate_selector.hidden_projection", "selector_hidden", embd, rank);
+    for (int i = 0; i < layers; ++i) {
+        const std::string src = "dflash.layers." + std::to_string(i) + ".";
+        const std::string dst = "blk." + std::to_string(i) + ".";
+        read_norm(src + "input_layernorm", dst + "attn_norm", embd);
+        read_norm(src + "post_attention_layernorm", dst + "ffn_norm", embd);
+        read_quantized(src + "self_attn.q_proj", dst + "attn_q", embd, q_size);
+        read_quantized(src + "self_attn.k_proj", dst + "attn_k", embd, k_size);
+        read_quantized(src + "self_attn.v_proj", dst + "attn_v", embd, k_size);
+        read_quantized(src + "self_attn.o_proj", dst + "attn_output", q_size, embd);
+        read_norm(src + "self_attn.q_norm", dst + "attn_q_norm", hd);
+        read_norm(src + "self_attn.k_norm", dst + "attn_k_norm", hd);
+        read_quantized(src + "mlp.gate_proj", dst + "ffn_gate", embd, ff);
+        read_quantized(src + "mlp.up_proj", dst + "ffn_up", embd, ff);
+        read_quantized(src + "mlp.down_proj", dst + "ffn_down", ff, embd);
+        read_base_kernel(src + "attention_conv.base_kernel", dst + "attn_conv_base");
+        read_quantized(src + "attention_conv.kernel_projection", dst + "attn_conv_proj", embd, conv_rows);
+        read_base_kernel(src + "mlp_conv.base_kernel", dst + "ffn_conv_base");
+        read_quantized(src + "mlp_conv.kernel_projection", dst + "ffn_conv_proj", embd, conv_rows);
+    }
+    size_t draft_count = 0;
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if (it.key().compare(0, 7, "dflash.") == 0) {
+            ++draft_count;
+            if (!seen.count(it.key())) {
+                throw std::runtime_error("XEIRON: unread dflash tensor " + it.key());
+            }
+        }
+    }
+    if (seen.size() != draft_count) {
+        throw std::runtime_error("XEIRON: unexpected dflash tensors");
+    }
+    write_hadamard_metadata(xe.meta.get(), rotated, inverse_rotated);
 }
 
 std::unique_ptr<llama_xeiron> llama_xeiron_open(const char * path, FILE * file) {
     auto xe = std::make_unique<llama_xeiron>();
+    bool draft = false;
+    std::string open_path;
+    if (path && *path) {
+        open_path = path;
+        if (open_path.size() >= 7 && open_path.compare(open_path.size() - 7, 7, "#dflash") == 0) {
+            draft = true;
+            open_path.resize(open_path.size() - 7);
+        }
+    }
     if (file) {
         xe->file.reset(file, [](FILE *) {});
     } else if (path && *path) {
-        file = ggml_fopen(path, "rb");
+        file = ggml_fopen(open_path.c_str(), "rb");
         if (file) {
             xe->file.reset(file, fclose);
         }
@@ -194,8 +370,13 @@ std::unique_ptr<llama_xeiron> llama_xeiron_open(const char * path, FILE * file) 
     uint64_t base = 0;
     const auto toc = llama_xeiron_read(file, &base);
     xe->meta.reset(gguf_init_empty());
-    llama_xeiron_metadata(xe->meta.get(), toc);
-    read_tensors(*xe, toc, base);
+    if (draft) {
+        llama_xeiron_draft_metadata(xe->meta.get(), toc);
+        read_draft(*xe, toc, base);
+    } else {
+        llama_xeiron_metadata(xe->meta.get(), toc);
+        read_tensors(*xe, toc, base);
+    }
     return xe;
 }
 
@@ -212,19 +393,22 @@ static void read_section(FILE * file, size_t offset, void * data, size_t bytes) 
 
 void llama_xeiron_rows(const llama_xeiron & xe, const ggml_tensor * t, size_t first, size_t count, void * dst) {
     const auto & w = xe.weights.at(t->name);
-    const size_t rows = t->ne[1];
+    const size_t rows = ggml_nrows(t);
     if (!count || first >= rows || count > rows - first) {
         throw std::runtime_error("XEIRON: invalid row range");
     }
     if (t->type == GGML_TYPE_F32) {
         float * out = static_cast<float *>(dst);
         if (!w.offset) {
-            std::fill_n(out, t->ne[0], w.bias);
+            std::fill_n(out, count*size_t(t->ne[0]), w.bias);
         } else {
             std::vector<ggml_bf16_t> norm(t->ne[0]);
-            read_section(xe.file.get(), w.offset, norm.data(), norm.size()*sizeof(norm[0]));
-            for (size_t i = 0; i < norm.size(); ++i) {
-                out[i] = ggml_bf16_to_fp32(norm[i]) + w.bias;
+            for (size_t r = 0; r < count; ++r) {
+                const size_t row = first + r;
+                read_section(xe.file.get(), w.offset + row*size_t(t->ne[0])*sizeof(ggml_bf16_t), norm.data(), norm.size()*sizeof(norm[0]));
+                for (size_t i = 0; i < norm.size(); ++i) {
+                    out[r*size_t(t->ne[0]) + i] = ggml_bf16_to_fp32(norm[i]) + w.bias;
+                }
             }
         }
         return;
@@ -273,7 +457,7 @@ void llama_xeiron_rows(const llama_xeiron & xe, const ggml_tensor * t, size_t fi
 }
 
 void llama_xeiron_load(const llama_xeiron & xe, ggml_tensor * t, bool check) {
-    const size_t rows = t->ne[1];
+    const size_t rows = ggml_nrows(t);
     const size_t chunk = std::min(rows, std::max<size_t>(1, (8*1024*1024)/t->nb[1]));
     const bool host = ggml_backend_buffer_is_host(t->buffer);
     std::vector<uint8_t> scratch(host ? 0 : chunk*t->nb[1]);

@@ -53,7 +53,7 @@ static void dump(const llama_xeiron & xe, const char * name, const char * starts
 }
 
 static void test_blocks() {
-    for (int id = GGML_TYPE_XE_T2; id <= GGML_TYPE_XE_P6; ++id) {
+    for (int id = GGML_TYPE_XE_T2; id <= GGML_TYPE_XE_P3; ++id) {
         const auto type = ggml_type(id);
         const size_t stride = ggml_type_size(type);
         const bool trellis = type <= GGML_TYPE_XE_T4;

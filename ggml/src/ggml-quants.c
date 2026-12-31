@@ -5620,6 +5620,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_XE_P4:
         case GGML_TYPE_XE_P5:
         case GGML_TYPE_XE_P6:
+        case GGML_TYPE_XE_P3:
             {
                 const size_t stride = ggml_type_size(type);
                 const size_t tail = type >= GGML_TYPE_XE_P4 ? 4 : 2;

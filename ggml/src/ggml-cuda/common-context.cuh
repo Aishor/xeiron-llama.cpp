@@ -186,7 +186,7 @@ struct ggml_backend_cuda_context {
     std::string name;
     cudaEvent_t copy_event = nullptr;
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    float2 * xeiron_tables[6] = {};
+    float2 * xeiron_tables[7] = {};
 #endif
 
     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};

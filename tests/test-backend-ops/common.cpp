@@ -120,7 +120,7 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
     if (ggml_is_empty(tensor)) {
         return;
     }
-    if (tensor->type >= GGML_TYPE_XE_T2 && tensor->type <= GGML_TYPE_XE_P6) {
+    if (tensor->type >= GGML_TYPE_XE_T2 && tensor->type <= GGML_TYPE_XE_P3) {
         init_tensor_xeiron(tensor);
         return;
     }
