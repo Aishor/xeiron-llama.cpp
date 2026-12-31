@@ -1260,6 +1260,10 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 6656, n, 1024, {1, 1}, {1, 1}));
         }
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 13, 8, 19968, {1, 1}, {1, 1}));
+        for (int n : {17, 64, 65, 130}) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 5, n, 256, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 150, n, 7*256, {1, 1}, {1, 1}));
+        }
     }
 
     // tiny inner dimension, e.g. NemoChonk hyper-connection read [3,1], mix [3,3], write [1,3]

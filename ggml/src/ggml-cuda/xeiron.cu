@@ -694,6 +694,155 @@ __global__ static void xe_gemm_tc(xe_sections sec, const int8_t * xq, const floa
 #endif
 }
 
+// GEMM for more than 16 tokens. Each block of 256 threads decodes its rings straight into shared memory, so packed weights are the only VRAM reads.
+// Rows of 16 bytes keep the 32 lanes of a load on different shared-memory banks. Two buffers overlap the VRAM reads with the dot products.
+template<class block, int M, int N>
+__global__ static void xe_gemm_pp(xe_sections w, const int8_t * xq, const float * xs, const uint16_t * table, float * y, int k, int m, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(!block::polar, "trellis only");
+    constexpr int B = block::depth;
+    constexpr int R = M + N <= 128 ? 4 : 2; // rings per step
+    constexpr int NW = M*R/256, NX = N*R/256;
+    constexpr int cols = M*N/2048;          // tiles of 8 tokens per warp, for two tiles of 16 rows
+    constexpr int groups = N/8/cols;
+    static_assert(NW > 0 && NX > 0 && cols*groups*8 == N && 8/groups*32 == M, "unsupported tile");
+    __shared__ __align__(16) uint16_t lut[block::entries];
+    __shared__ __align__(16) uint4 W[2][R][2][M];
+    __shared__ __align__(16) uint4 X[2][R][2][N];
+    __shared__ float sw[2][M][R];
+    __shared__ float sx[2][N][R];
+    xe_load_lut<block>(lut, table);
+    __syncthreads();
+
+    const int tid = threadIdx.x, warp = tid/32, g = tid%32/4, c = tid%4;
+    const int nb = k/256, steps = k/(32*R);
+    const int row0 = warp/groups*32, tok0 = warp%groups*cols*8;
+    const int first_row = blockIdx.x*M, first_tok = blockIdx.y*N;
+
+    uint32_t code[NW][B + 1];
+    float gs[NW];
+    uint4 xv[NX][2];
+    float xscale[NX];
+
+    // VRAM to registers. Rows and tokens past the end read as zeros.
+    auto fetch = [&](int step) {
+        const int base = step%(8/R)*R;
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            const int i = tid + j*256, row = first_row + i/R, ring = base + i%R;
+            gs[j] = 0;
+#pragma unroll
+            for (int q = 0; q <= B; ++q) {
+                code[j][q] = 0;
+            }
+            if (row < m) {
+                const int64_t b = w.first + int64_t(row)*nb + step/(8/R);
+                const auto * p = reinterpret_cast<const uint32_t *>(w.codes) + (b*8 + ring)*B;
+                code[j][0] = ring ? p[-1] : 0;
+#pragma unroll
+                for (int q = 0; q < B; ++q) {
+                    code[j][q + 1] = p[q];
+                }
+                gs[j] = __half2float(w.gravity[b])*((1 + ((w.rings[b*4 + ring/2] >> (4*(ring & 1))) & 15))/16.0f);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NX; ++j) {
+            const int i = tid + j*256, tok = first_tok + i/R, ring = step*R + i%R;
+            xv[j][0] = xv[j][1] = make_uint4(0, 0, 0, 0);
+            xscale[j] = 0;
+            if (tok < n) {
+                const auto * p = reinterpret_cast<const uint4 *>(xq + int64_t(tok)*k) + 2*ring;
+                xv[j][0] = p[0];
+                xv[j][1] = p[1];
+                xscale[j] = xs[int64_t(tok)*(k/32) + ring];
+            }
+        }
+    };
+    // Registers to shared memory. The 12-bit history always fits in the previous word.
+    auto store = [&](int buf) {
+#pragma unroll
+        for (int j = 0; j < NW; ++j) {
+            const int i = tid + j*256;
+            uint32_t be[B + 1], v[8];
+#pragma unroll
+            for (int q = 0; q <= B; ++q) {
+                be[q] = __byte_perm(code[j][q], 0, 0x0123);
+            }
+#pragma unroll
+            for (int q = 0; q < 8; ++q) {
+                const int end = 32 + 4*B*(q + 1), a = end/32, o = end%32;
+                const uint32_t bits = o ? __funnelshift_r(be[o ? a : 0], be[a - 1], 32 - o) : be[a - 1];
+                v[q] = uint32_t(lut[(bits >> (2*B)) & (block::entries - 1)]) | (uint32_t(lut[bits & (block::entries - 1)]) << 16);
+            }
+            W[buf][i%R][0][i/R] = make_uint4(v[0], v[1], v[2], v[3]);
+            W[buf][i%R][1][i/R] = make_uint4(v[4], v[5], v[6], v[7]);
+            sw[buf][i/R][i%R] = gs[j];
+        }
+#pragma unroll
+        for (int j = 0; j < NX; ++j) {
+            const int i = tid + j*256;
+            X[buf][i%R][0][i/R] = xv[j][0];
+            X[buf][i%R][1][i/R] = xv[j][1];
+            sx[buf][i/R][i%R] = xscale[j];
+        }
+    };
+
+    float acc[2][cols][4] = {};
+    fetch(0);
+    store(0);
+    __syncthreads();
+    for (int step = 0; step < steps; ++step) {
+        const int buf = step & 1;
+        if (step + 1 < steps) {
+            fetch(step + 1);
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int a = row0 + 16*i + g;
+                const uint32_t a0 = reinterpret_cast<const uint32_t *>(&W[buf][r][0][a])[c], a1 = reinterpret_cast<const uint32_t *>(&W[buf][r][0][a + 8])[c];
+                const uint32_t a2 = reinterpret_cast<const uint32_t *>(&W[buf][r][1][a])[c], a3 = reinterpret_cast<const uint32_t *>(&W[buf][r][1][a + 8])[c];
+                const float g0 = sw[buf][a][r], g1 = sw[buf][a + 8][r];
+                const float r0 = g0*-12582912.0f, r1 = g1*-12582912.0f;
+#pragma unroll
+                for (int j = 0; j < cols; ++j) {
+                    const int t = tok0 + 8*j;
+                    const float s0 = sx[buf][t + 2*c][r], s1 = sx[buf][t + 2*c + 1][r];
+                    float f[4];
+                    xe_tc_mma(f, a0, a1, a2, a3, reinterpret_cast<const uint32_t *>(&X[buf][r][0][t + g])[c], reinterpret_cast<const uint32_t *>(&X[buf][r][1][t + g])[c]);
+                    acc[i][j][0] = fmaf(fmaf(f[0], g0, r0), s0, acc[i][j][0]);
+                    acc[i][j][1] = fmaf(fmaf(f[1], g0, r0), s1, acc[i][j][1]);
+                    acc[i][j][2] = fmaf(fmaf(f[2], g1, r1), s0, acc[i][j][2]);
+                    acc[i][j][3] = fmaf(fmaf(f[3], g1, r1), s1, acc[i][j][3]);
+                }
+            }
+        }
+        if (step + 1 < steps) {
+            store(buf ^ 1);
+            __syncthreads();
+        }
+    }
+    const float scale = *reinterpret_cast<const float *>(table + block::entries);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < cols; ++j) {
+#pragma unroll
+            for (int z = 0; z < 4; ++z) {
+                const int a = first_row + row0 + 16*i + g + 8*(z/2), t = first_tok + tok0 + 8*j + 2*c + z%2;
+                if (a < m && t < n) {
+                    y[int64_t(t)*m + a] = acc[i][j][z]*scale;
+                }
+            }
+        }
+    }
+#else
+    NO_DEVICE_CODE;
+#endif
+}
+
 // Grids measured on an RTX 5070 Ti: split the input when the matrix is wide, share the table across two row groups when it is not.
 template<class block, int passes>
 void launch_tc(ggml_backend_cuda_context & ctx, xe_sections w, const float * x, const uint16_t * table, float * y, int k, int m, int n) {
@@ -734,6 +883,19 @@ void launch(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
                     launch_tc<block, 1>(ctx, w, x, packed, y, k, m, n);
                 } else {
                     launch_tc<block, 2>(ctx, w, x, packed, y, k, m, n);
+                }
+                return;
+            }
+        }
+        if constexpr (!block::polar) {
+            if (n > 16) {
+                ggml_cuda_pool_alloc<int8_t> xq(ctx.pool(), size_t(n)*k);
+                ggml_cuda_pool_alloc<float> xs(ctx.pool(), size_t(n)*k/32);
+                xe_quant<<<unsigned(size_t(n)*k/256), 256, 0, stream>>>(static_cast<const float *>(b->data), xq.get(), xs.get(), nullptr, 0, k/256);
+                if (n <= 64) {
+                    xe_gemm_pp<block, 64, 64><<<dim3((m + 63)/64, 1), 256, 0, stream>>>(w, xq.get(), xs.get(), packed, y, k, m, n);
+                } else {
+                    xe_gemm_pp<block, 128, 128><<<dim3((m + 127)/128, (n + 127)/128), 256, 0, stream>>>(w, xq.get(), xs.get(), packed, y, k, m, n);
                 }
                 return;
             }
