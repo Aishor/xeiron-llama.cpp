@@ -32,4 +32,6 @@ struct llama_xeiron {
 // Return null for other formats. A recognized but invalid container is an error.
 LLAMA_API std::unique_ptr<llama_xeiron> llama_xeiron_open(const char * path, FILE * file = nullptr);
 LLAMA_API void llama_xeiron_rows(const llama_xeiron & xe, const ggml_tensor * tensor, size_t first, size_t count, void * dst);
+// Largest device buffer owned by the model, null if there is none.
+LLAMA_API ggml_backend_buffer_t llama_xeiron_weights_buffer(const llama_model * model);
 void llama_xeiron_load(const llama_xeiron & xe, ggml_tensor * tensor, bool check);

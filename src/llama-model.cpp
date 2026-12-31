@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "llama-xeiron.h"
 
 #include "llama-arch.h"
 #include "llama-ext.h"
@@ -2665,6 +2666,28 @@ llama_ftype llama_model::ftype() const {
 
 size_t llama_model::size() const {
     return pimpl->n_bytes;
+}
+
+ggml_backend_buffer_t llama_model::weights_buffer() const {
+    ggml_backend_buffer_t best = nullptr;
+    size_t best_size = 0;
+    for (const auto & ctx_buf : pimpl->ctxs_bufs) {
+        for (const auto & buf : ctx_buf.second) {
+            if (ggml_backend_buft_is_host(ggml_backend_buffer_get_type(buf.get()))) {
+                continue;
+            }
+            const size_t size = ggml_backend_buffer_get_size(buf.get());
+            if (size > best_size) {
+                best_size = size;
+                best = buf.get();
+            }
+        }
+    }
+    return best;
+}
+
+ggml_backend_buffer_t llama_xeiron_weights_buffer(const llama_model * model) {
+    return model ? model->weights_buffer() : nullptr;
 }
 
 size_t llama_model::n_tensors() const {

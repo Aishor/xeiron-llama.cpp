@@ -203,6 +203,8 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.get ("/metrics",                  ex_wrapper(routes.get_metrics));
     ctx_http.get ("/props",                    ex_wrapper(routes.get_props));
     ctx_http.post("/props",                    ex_wrapper(routes.post_props));
+    ctx_http.get ("/xeiron/parts",             ex_wrapper(routes.get_xeiron_parts));
+    ctx_http.post("/xeiron/parts",             ex_wrapper(routes.post_xeiron_parts));
     ctx_http.get ("/models",                   ex_wrapper(routes.get_models));
     ctx_http.get ("/v1/models",                ex_wrapper(routes.get_models));
     ctx_http.post("/completion",               ex_wrapper(routes.post_completions)); // legacy

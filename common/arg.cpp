@@ -968,6 +968,27 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
             }
             params.use_jinja = true;
         }
+
+        if (!params.xeiron_parts.empty()) {
+            if (!params.speculative.draft.mparams.path.empty() || !params.mmproj.path.empty()) {
+                throw std::invalid_argument("--xeiron-parts cannot be combined with --model-draft or --mmproj");
+            }
+            if (!string_ends_with(params.model.path, ".xeiron")) {
+                throw std::invalid_argument("--xeiron-parts needs a local .xeiron model");
+            }
+
+            const auto parts = string_split<std::string>(params.xeiron_parts, ',');
+            for (const auto & part : parts) {
+                if (part == "draft") {
+                    params.speculative.draft.mparams.path = params.model.path + "#dflash";
+                } else if (part == "vision") {
+                    params.mmproj.path = params.model.path + "#vision";
+                    params.mmproj_on_demand = true;
+                } else if (part != "none" || parts.size() != 1) {
+                    throw std::invalid_argument("invalid --xeiron-parts: " + params.xeiron_parts);
+                }
+            }
+        }
     };
 
     // parse all CLI args now, so that -hf is available below for remote preset resolution
@@ -2737,6 +2758,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.mmproj_use_gpu = value;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
+    add_opt(common_arg(
+        {"--mmproj-on-demand"},
+        {"--no-mmproj-on-demand"},
+        string_format("whether to keep the multimodal projector weights in RAM and upload them only for encoding, using draft model memory when available (default: %s)", params.mmproj_on_demand ? "enabled" : "disabled"),
+        [](common_params & params, bool value) {
+            params.mmproj_on_demand = value;
+        }
+    ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_ON_DEMAND"));
+    add_opt(common_arg(
+        {"--xeiron-parts"}, "LIST",
+        "comma-separated parts of the .xeiron model file to load: draft, vision or none\n"
+        "sets --model-draft, --mmproj and --mmproj-on-demand, can be changed later with POST /xeiron/parts",
+        [](common_params & params, const std::string & value) {
+            params.xeiron_parts = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_XEIRON_PARTS"));
     add_opt(common_arg(
         // note: "-mmdev" must sort after "--rpc" in the preset map, else RPC devices are not registered yet
         {"-mmdev", "--mmproj-device"}, "DEVICE",

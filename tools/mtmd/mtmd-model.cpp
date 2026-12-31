@@ -1635,7 +1635,7 @@ struct mtmd_model_loader {
         }
     }
 
-    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, bool no_alloc) {
+    void load_tensors(mtmd_model & model, ggml_backend_buffer_type_t buft, const mtmd_model_params & mparams) {
         auto & hparams = model.hparams;
         std::map<std::string, size_t> tensor_offset;
         std::vector<ggml_tensor *> tensors_to_load;
@@ -4824,10 +4824,14 @@ struct mtmd_model_loader {
             }
 
             // alloc memory and offload data
-            model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
-            ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (mparams.weights_on_demand && !mparams.no_alloc) {
+                model.swap.init(model.ctx_data.get(), buft, mparams.lend_buffer);
+            } else {
+                model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+                ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            }
             // read the weight from file
-            if (!no_alloc) {
+            if (!mparams.no_alloc) {
                 if (xe) {
                     float rot[64][64];
                     rot[0][0] = 0.125f;
@@ -4839,7 +4843,11 @@ struct mtmd_model_loader {
                             }
                         }
                     }
-                    ggml_backend_tensor_set(model.xeiron_hadamard, rot, 0, sizeof(rot));
+                    if (mparams.weights_on_demand) {
+                        std::memcpy(model.swap.host(model.xeiron_hadamard), rot, sizeof(rot));
+                    } else {
+                        ggml_backend_tensor_set(model.xeiron_hadamard, rot, 0, sizeof(rot));
+                    }
                 }
                 size_t data_loaded = 0;
                 for (auto & t : tensors_to_load) {
@@ -4856,12 +4864,16 @@ struct mtmd_model_loader {
                     }
                     size_t num_bytes = ggml_nbytes(cur);
                     if (xe) {
-                        read_buf.resize(num_bytes);
-                        llama_xeiron_rows(*xe, cur, 0, ggml_nrows(cur), read_buf.data());
-                        ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
-                    } else if (ggml_backend_buft_is_host(buft)) {
+                        if (mparams.weights_on_demand) {
+                            llama_xeiron_rows(*xe, cur, 0, ggml_nrows(cur), model.swap.host(cur));
+                        } else {
+                            read_buf.resize(num_bytes);
+                            llama_xeiron_rows(*xe, cur, 0, ggml_nrows(cur), read_buf.data());
+                            ggml_backend_tensor_set(cur, read_buf.data(), 0, num_bytes);
+                        }
+                    } else if (mparams.weights_on_demand || ggml_backend_buft_is_host(buft)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
-                        fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
+                        fin.read(reinterpret_cast<char *>(mparams.weights_on_demand ? model.swap.host(cur) : cur->data), num_bytes);
                     } else {
                         // read into a temporary buffer first, then copy to device memory
                         read_buf.resize(num_bytes);
@@ -4875,6 +4887,9 @@ struct mtmd_model_loader {
                             throw std::runtime_error(mtmd_format("%s: model loading cancelled by progress_callback\n", __func__));
                         }
                     }
+                }
+                if (mparams.weights_on_demand) {
+                    model.swap.acquire();
                 }
                 LOG_DBG("%s: loaded %zu tensors from %s\n", __func__, tensors_to_load.size(), fname.c_str());
             } else {
@@ -5050,13 +5065,17 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_min_tokens = params.image_min_tokens;
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
-        loader.load_tensors(*model, buft, params.no_alloc);
+        loader.load_tensors(*model, buft, params);
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));
         }
         return model;
     };
+
+    if (params.weights_on_demand && (loader.has_audio || loader.has_gen_audio)) {
+        throw std::runtime_error(mtmd_format("%s: weights_on_demand is only supported for vision-only models\n", __func__));
+    }
 
     mtmd_models res;
     if (loader.has_vision) {

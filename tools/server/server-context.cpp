@@ -18,6 +18,7 @@
 #include "fit.h"
 #include "llama.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-xeiron.h"
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -61,8 +62,13 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
-    auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+    int32_t n_max = common_speculative_n_max(&params.speculative);
+    if (!params.xeiron_parts.empty()) {
+        // the context is kept when the draft is loaded later
+        n_max = std::max(n_max, params.speculative.draft.n_max);
+    }
+
+    auto result = common_speculative_get_output_limits(params.n_batch, params.n_parallel, n_max);
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
@@ -1055,6 +1061,9 @@ static int encode_mtmd_chunk(const server_slot & slot, server_mbatch & cache, si
     SLT_TRC(slot, "encoding mtmd batch from idx = %zu, n_chunks = %d\n", idx, n_added);
 
     cache = {};
+    if (slot.ctx_dft) {
+        llama_synchronize(slot.ctx_dft); // its weights may be lent to the projector
+    }
     res = mtmd_batch_encode(mbatch.get());
     if (res != 0) {
         SLT_ERR(slot, "failed to encode mtmd batch for chunk idx = %zu, res = %d\n", idx, res);
@@ -1169,6 +1178,60 @@ public:
         metrics.reset_bucket();
     }
 
+    // loads or frees the optional parts of a .xeiron file, the main model stays loaded
+    // note: called from HTTP threads, the caller must serialize the calls
+    bool set_parts(bool draft, bool vision, std::string & error) {
+        const std::string base_path = params_base.model.path;
+        if (params_base.xeiron_parts.empty()) {
+            error = "start the server with --xeiron-parts to change them";
+            return false;
+        }
+
+        common_params new_params = params_base;
+
+        if (draft) {
+            new_params.speculative.draft.mparams.path = base_path + "#dflash";
+            const auto types_gguf = common_speculative_types_from_gguf(new_params.speculative.draft.mparams.path);
+            if (!types_gguf.empty()) {
+                new_params.speculative.types = types_gguf;
+            }
+        } else {
+            new_params.speculative.draft.mparams.path.clear();
+            new_params.speculative.types = { COMMON_SPECULATIVE_TYPE_NONE };
+        }
+
+        new_params.speculative.draft.ctx_tgt = nullptr;
+        new_params.speculative.draft.ctx_dft = nullptr;
+
+        if (vision) {
+            new_params.mmproj.path = base_path + "#vision";
+            new_params.mmproj_on_demand = true;
+        } else {
+            new_params.mmproj.path.clear();
+            new_params.mmproj_on_demand = false;
+        }
+
+        const bool ok = queue_tasks.reconfigure(
+            [this]() {
+                reconfigure_error.clear();
+                keep_target = true; // reset by handle_sleeping_state()
+            },
+            [this, &new_params]() {
+                params_prev = params_base;
+                params_base = new_params;
+            });
+
+        if (!ok) {
+            error = "the server is busy";
+            return false;
+        }
+        if (!reconfigure_error.empty()) {
+            error = reconfigure_error;
+            return false;
+        }
+        return true;
+    }
+
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -1241,6 +1304,10 @@ private:
     std::set<std::string> model_tags;    // informational tags
 
     bool sleeping = false;
+    bool keep_target = false;
+
+    common_params params_prev;
+    std::string reconfigure_error;
 
     int64_t t_last_load_progress_ms = 0;
 
@@ -1262,25 +1329,27 @@ private:
     void destroy() {
         flush_prompt_cache();
 
+        mtmd_free(mctx);
+        mctx = nullptr;
+
         spec.reset();
         spec_init.reset();
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
 
-        llama_init.reset();
+        if (!keep_target) {
+            llama_init.reset();
 
-        ctx_tgt = nullptr;
-        model_tgt = nullptr;
-
-        mtmd_free(mctx);
-        mctx = nullptr;
+            ctx_tgt = nullptr;
+            model_tgt = nullptr;
+        }
     }
 
     void handle_sleeping_state(bool new_state) {
         GGML_ASSERT(sleeping != new_state);
         if (new_state) {
-            if (callback_state) {
+            if (callback_state && !keep_target) {
                 callback_state(SERVER_STATE_SLEEPING, {});
                 // note: for sleeping == false, event is emitted by load_model()
             }
@@ -1289,8 +1358,16 @@ private:
         } else {
             SRV_INF("%s", "server is exiting sleeping state\n");
             if (!load_model(params_base)) {
-                GGML_ABORT("failed to reload model after sleeping");
+                if (!keep_target) {
+                    GGML_ABORT("failed to reload model after sleeping");
+                }
+                reconfigure_error = "failed to load the requested parts, the previous ones were restored";
+                destroy();
+                if (!load_model(params_prev)) {
+                    GGML_ABORT("failed to reload model after sleeping");
+                }
             }
+            keep_target = false;
         }
         sleeping = new_state;
     }
@@ -1381,6 +1458,7 @@ private:
             mparams.image_min_tokens = params_base.image_min_tokens;
             mparams.image_max_tokens = params_base.image_max_tokens;
             mparams.batch_max_tokens = params_base.mtmd_batch_max_tokens;
+            mparams.weights_on_demand = params_base.mmproj_on_demand;
             mparams.media_marker     = media_marker.c_str();
             // progress callback
             mparams.progress_callback           = load_progress_callback;
@@ -1441,7 +1519,11 @@ private:
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        llama_init = common_init_from_params(params_base);
+        if (llama_init) {
+            llama_memory_clear(llama_get_memory(ctx_tgt), true);
+        } else {
+            llama_init = common_init_from_params(params_base);
+        }
 
         model_tgt = llama_init->model();
         ctx_tgt   = llama_init->context();
@@ -1532,6 +1614,9 @@ private:
                 }
             }
 
+            if (model_dft) {
+                mparams.lend_buffer = llama_xeiron_weights_buffer(model_dft);
+            }
             mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
             if (mctx == nullptr) {
                 SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
@@ -1838,6 +1923,10 @@ private:
         if (!is_resume) {
             return init();
         }
+
+        chat_params.allow_image = mtmd_cap.vision;
+        chat_params.allow_audio = mtmd_cap.audio;
+        chat_params.allow_video = mtmd_cap.video;
 
         if (callback_state) {
             callback_state(SERVER_STATE_READY, {});
@@ -5752,8 +5841,7 @@ struct server_res_generator : server_res_spipe {
     server_queue * queue_awake = nullptr; // set while this response keeps the server awake
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
-        // fast path in case sleeping is disabled
-        bypass_sleep |= sleep_idle_seconds < 0;
+        GGML_UNUSED(sleep_idle_seconds);
         if (!bypass_sleep) {
             queue_tasks.wait_until_no_sleep();
             queue_awake = &queue_tasks;
@@ -6085,6 +6173,11 @@ server_routes::server_routes(const common_params & params, server_context & ctx_
           queue_results(ctx_server.impl->queue_results) {
     init_routes();
 
+    refresh_meta = [this, &ctx_server]() {
+        retired_meta.push_back(std::move(meta));
+        update_meta(ctx_server);
+    };
+
     // note: this must be registered before load_model()
     //       so that on sleep phase, the callback is called before ctx is destroyed
     queue_tasks.on_sleeping_state([this](bool is_sleeping) {
@@ -6405,6 +6498,56 @@ void server_routes::init_routes() {
         // update any props here
 
         res->ok({{ "success", true }});
+        return res;
+    };
+
+    // note: these handlers do not count as requests in flight
+    this->xeiron_draft = !params.speculative.draft.mparams.path.empty();
+    this->xeiron_vision = !params.mmproj.path.empty();
+
+    this->get_xeiron_parts = [this](const server_http_req &) {
+        auto res = create_response(true);
+        std::lock_guard<std::mutex> lock(mutex_parts);
+        res->ok({{ "draft", xeiron_draft }, { "vision", xeiron_vision }});
+        return res;
+    };
+
+    this->post_xeiron_parts = [this](const server_http_req & req) {
+        auto res = create_response(true);
+        json body;
+        try {
+            body = json::parse(req.body);
+        } catch (const std::exception &) {
+        }
+        if (!body.is_object() ||
+            (body.contains("draft") && !body["draft"].is_boolean()) ||
+            (body.contains("vision") && !body["vision"].is_boolean())) {
+            res->error(format_error_response("invalid request body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_parts);
+        const bool new_draft  = body.contains("draft")  ? body["draft"].get<bool>()  : xeiron_draft;
+        const bool new_vision = body.contains("vision") ? body["vision"].get<bool>() : xeiron_vision;
+
+        std::string error;
+        const bool changed = new_draft != xeiron_draft || new_vision != xeiron_vision;
+        if (changed && !ctx_server.set_parts(new_draft, new_vision, error)) {
+            if (error == "the server is busy") {
+                res->error(format_error_response(error, ERROR_TYPE_UNAVAILABLE));
+            } else {
+                res->error(format_error_response(error, ERROR_TYPE_SERVER));
+            }
+            return res;
+        }
+
+        if (changed) {
+            xeiron_draft = new_draft;
+            xeiron_vision = new_vision;
+            refresh_meta();
+        }
+
+        res->ok({{ "draft", xeiron_draft }, { "vision", xeiron_vision }});
         return res;
     };
 

@@ -134,6 +134,11 @@ struct mtmd_context_params {
     // If it returns false, model loading is immediately aborted.
     mtmd_progress_callback progress_callback;
     void * progress_callback_user_data;
+
+    // weights kept in RAM and uploaded only for encoding; the contents of lend_buffer are restored after each encoding,
+    // the caller guarantees it is not used meanwhile and outlives the context (or is not encoded again)
+    bool weights_on_demand;
+    ggml_backend_buffer_t lend_buffer;
 };
 
 MTMD_API const char * mtmd_default_marker(void);

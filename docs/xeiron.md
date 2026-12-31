@@ -30,6 +30,22 @@ With one slot on the same 16 GB RTX 5070 Ti, `-ngl 99 -fa on -b 1024 -ub 512 -fi
 
 On three images (1826 tokens), mean per-token cosine similarity to the F16 projector was 0.9807 for T4C and 0.9769 for Q4_K_M on an RTX 5070 Ti. The individual means for T4C were 0.9455 on `test-1.jpeg`, 0.9868 on a generated table and 0.9925 on a generated chart. The JPEG fell below the 0.98 quality target. These measurements do not establish F16 equivalence.
 
+### On-demand weights
+
+`--mmproj-on-demand` keeps the projector weights in RAM and uploads them only while an image is encoded. With a draft model on the same device, the projector is written over the draft weights and the draft is restored afterwards from a copy in RAM. Its context and KV cache are not touched. Without a draft, or if the projector does not fit, a temporary buffer is used. The compute buffer of the projector stays allocated. Only vision projectors are supported.
+
+## Optional parts
+
+`llama-server` can take the parts from the model path and change them while it runs:
+
+```sh
+llama-server -m Muse-Glimmer-1.5-30B-A3-L.xeiron --xeiron-parts draft,vision --spec-draft-n-max 15 -ngl 99 -c 32768 -np 1
+curl http://127.0.0.1:8080/xeiron/parts
+curl http://127.0.0.1:8080/xeiron/parts -d '{"draft": false, "vision": true}'
+```
+
+`--xeiron-parts none` starts with the text model only. A change keeps the main model loaded but clears its KV cache and the RAM prompt cache, so the next request reads its whole prompt again. The server answers 503 while a request is running. If the new parts do not load, the previous ones are restored and the request fails.
+
 ## Draft model
 
 Containers that include a DFlash2 draft can use it for speculative decoding. Add `#dflash` to the same path. The speculative type is detected from the metadata.

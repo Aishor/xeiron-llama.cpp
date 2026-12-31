@@ -1044,6 +1044,7 @@ struct llama_model {
     llama_ftype ftype() const;
 
     size_t size() const; // file size
+    ggml_backend_buffer_t weights_buffer() const;
     size_t n_tensors() const;
     size_t n_devices() const;
     const float * tensor_split() const;

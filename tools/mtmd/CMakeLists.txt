@@ -28,6 +28,8 @@ set(MTMD_CORE_SOURCES
     mtmd-subcontext.h
     mtmd-impl.h
     mtmd-model.h
+    mtmd-swap.cpp
+    mtmd-swap.h
     mtmd-graph.h
 )
 

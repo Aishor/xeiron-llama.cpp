@@ -3,6 +3,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "mtmd-impl.h"
+#include "mtmd-swap.h"
 
 #include <algorithm>
 #include <array>
@@ -1292,6 +1293,7 @@ struct mtmd_model {
     // weights
     ggml_context_ptr        ctx_data;
     ggml_backend_buffer_ptr buf;
+    mtmd_weight_swap        swap;
     std::map<ggml_backend_dev_t, size_t> mem_weights;
 
     // embeddings
@@ -1738,6 +1740,8 @@ struct mtmd_model_params {
     bool no_alloc = false; // only create the tensors, do not read their data
     mtmd_progress_callback progress_callback = nullptr;
     void * progress_callback_user_data = nullptr;
+    bool weights_on_demand = false;
+    ggml_backend_buffer_t lend_buffer = nullptr;
 };
 
 // the modalities of an mmproj file, a missing one is nullptr

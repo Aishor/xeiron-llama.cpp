@@ -322,6 +322,33 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
                 break; // go back to process new tasks or terminate
             }
 
+            // no tasks, check for pending reconfigure
+            if (reconfigure_pending) {
+                sleeping = true;
+                if (reconfigure_before) {
+                    reconfigure_before();
+                }
+                // Call order cb0 -> cb1 -> cb{N}
+                for (auto & cb : callback_sleeping_state) {
+                    cb(true);
+                }
+                if (reconfigure_apply) {
+                    reconfigure_apply();
+                }
+                // Call order cb{N} -> cb1 -> cb0
+                for (size_t i = callback_sleeping_state.size(); i > 0; i--) {
+                    callback_sleeping_state[i - 1](false);
+                }
+                sleeping = false;
+                reconfigure_pending = false;
+                reconfigure_done = true;
+                reconfigure_before = nullptr;
+                reconfigure_apply = nullptr;
+                time_last_task = ggml_time_ms();
+                condition_tasks.notify_all();
+                break;
+            }
+
             // no tasks, check for sleeping state
             if (should_sleep()) {
                 QUE_INF("%s", "entering sleeping state\n");
@@ -351,7 +378,7 @@ void server_queue::start_loop(int64_t idle_sleep_ms) {
             } else {
                 // wait for new tasks or timeout for checking sleeping condition
                 bool res = condition_tasks.wait_for(lock, max_wait_time, [&]{
-                    return (!queue_tasks.empty() || !running);
+                    return (!queue_tasks.empty() || !running || reconfigure_pending);
                 });
                 if (res) {
                     break; // new task arrived or terminate

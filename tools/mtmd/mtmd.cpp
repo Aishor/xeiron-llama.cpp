@@ -621,6 +621,8 @@ mtmd_context_params mtmd_context_params_default() {
         /* batch_max_tokens  */ 1024,
         /* progress_callback */ nullptr,
         /* progress_callback_user_data */ nullptr,
+        /* weights_on_demand */ false,
+        /* lend_buffer */ nullptr,
     };
     return params;
 }
@@ -836,6 +838,8 @@ struct mtmd_context {
     mtmd_models models;
     std::unique_ptr<mtmd_backends> backends; // shared by the subcontexts
 
+    bool on_demand = false;
+
     // held by every public function that runs a graph, the internals never lock
     std::mutex compute_mutex;
 
@@ -921,6 +925,7 @@ struct mtmd_context {
         text_model      (text_model),
         batch_max_tokens(ctx_params.batch_max_tokens)
     {
+        on_demand = ctx_params.weights_on_demand && !no_alloc;
         if (ctx_params.image_marker != nullptr) {
             throw std::runtime_error("custom image_marker is not supported anymore, use media_marker instead");
         }
@@ -954,6 +959,8 @@ struct mtmd_context {
         model_params.image_min_tokens            = ctx_params.image_min_tokens;
         model_params.image_max_tokens            = ctx_params.image_max_tokens;
         model_params.no_alloc                    = no_alloc;
+        model_params.weights_on_demand           = ctx_params.weights_on_demand && !no_alloc;
+        model_params.lend_buffer                 = ctx_params.lend_buffer;
         model_params.progress_callback           = ctx_params.progress_callback;
         model_params.progress_callback_user_data = ctx_params.progress_callback_user_data;
 
@@ -1068,6 +1075,9 @@ struct mtmd_context {
             if (ctx_params.warmup && !no_alloc) {
                 backends->reserve_output();
             }
+        }
+        if (models.v && models.v->swap.active()) {
+            models.v->swap.release();
         }
     }
 
@@ -2972,10 +2982,25 @@ static int32_t mtmd_encode_chunk_impl(mtmd_context * ctx, const mtmd_input_chunk
     return 1;
 }
 
+struct mtmd_weight_swap_guard {
+    mtmd_context * ctx;
+    explicit mtmd_weight_swap_guard(mtmd_context * ctx_) : ctx(ctx_) {
+        if (ctx->on_demand && ctx->models.v) {
+            ctx->models.v->swap.acquire();
+        }
+    }
+    ~mtmd_weight_swap_guard() {
+        if (ctx->on_demand && ctx->models.v) {
+            ctx->models.v->swap.release();
+        }
+    }
+};
+
 int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
     // this is the non-batching version
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
+        mtmd_weight_swap_guard guard(ctx);
         return mtmd_encode_chunk_impl(ctx, chunk, ctx->output);
     } catch (const std::exception & e) {
         LOG_ERR("%s: error: %s\n", __func__, e.what());
@@ -2986,6 +3011,7 @@ int32_t mtmd_encode_chunk(mtmd_context * ctx, const mtmd_input_chunk * chunk) {
 int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tokens * image_tokens) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     try {
+        mtmd_weight_swap_guard guard(ctx);
         ctx->output.release_buffer();
         return mtmd_encode_impl(ctx, image_tokens, ctx->output);
     } catch (const std::exception & e) {
@@ -5056,6 +5082,7 @@ int32_t mtmd_batch_encode(mtmd_batch * batch) {
     std::lock_guard<std::mutex> lock(batch->ctx->compute_mutex);
     batch->encoded = false;
     try {
+        mtmd_weight_swap_guard guard(batch->ctx);
         const int32_t ret = mtmd_batch_encode_impl(batch);
         batch->encoded = ret == 0;
         return ret;

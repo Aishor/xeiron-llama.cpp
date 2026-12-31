@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <deque>
 #include <exception>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -20,6 +21,11 @@ private:
     bool req_stop_sleeping = false;
     int64_t time_last_task = 0;
     int n_inflight = 0; // requests that keep the server awake, see wait_until_no_sleep()
+
+    std::function<void()> reconfigure_before;
+    std::function<void()> reconfigure_apply;
+    bool reconfigure_pending = false;
+    bool reconfigure_done = false;
 
     // queues
     std::deque<server_task> queue_tasks;
@@ -81,6 +87,27 @@ public:
 
     // let the server sleep again once the caller no longer uses the server state
     void release_inflight();
+
+    // run before() and apply() through an instant sleep cycle
+    // returns false if sleeping, a reconfigure is already pending, or requests are in flight / queued
+    bool reconfigure(std::function<void()> before, std::function<void()> apply) {
+        std::unique_lock<std::mutex> lock(mutex_tasks);
+        if (sleeping || reconfigure_pending || n_inflight > 0 || !queue_tasks.empty()) {
+            return false;
+        }
+        reconfigure_before = std::move(before);
+        reconfigure_apply = std::move(apply);
+        reconfigure_pending = true;
+        reconfigure_done = false;
+        condition_tasks.notify_all();
+        condition_tasks.wait(lock, [&]{
+            return (!running || reconfigure_done);
+        });
+        if (!running) {
+            return false;
+        }
+        return reconfigure_done;
+    }
 
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);

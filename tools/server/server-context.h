@@ -7,6 +7,7 @@
 #include "json.h"
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -112,6 +113,13 @@ struct server_routes {
         this->meta = std::make_unique<server_context_meta>(ctx_server.get_meta());
     }
 
+    // state of /xeiron/parts
+    std::mutex mutex_parts;
+    std::function<void()> refresh_meta;
+    std::vector<std::unique_ptr<const server_context_meta>> retired_meta; // may still be read by other requests
+    bool xeiron_draft = false;
+    bool xeiron_vision = false;
+
     // handlers using lambda function, so that they can capture `this` without `std::bind`
     // they won't be called until ctx_http.is_ready is set to true
     server_http_context::handler_t get_health;
@@ -120,6 +128,8 @@ struct server_routes {
     server_http_context::handler_t post_slots;
     server_http_context::handler_t get_props;
     server_http_context::handler_t post_props;
+    server_http_context::handler_t get_xeiron_parts;
+    server_http_context::handler_t post_xeiron_parts;
     server_http_context::handler_t post_infill;
     server_http_context::handler_t post_completions;
     server_http_context::handler_t post_completions_oai;
