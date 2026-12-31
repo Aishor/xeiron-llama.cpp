@@ -239,6 +239,22 @@ struct test_mul_mat : public test_case {
     }
 };
 
+struct test_xeiron_projections : public test_mul_mat {
+    test_xeiron_projections(ggml_type type, int tokens, int outputs)
+        : test_mul_mat(type, GGML_TYPE_F32, 96, tokens, 7*256, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, outputs) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context *) override {
+        auto * x = ggml_new_tensor_2d(ctx, type_b, k, n);
+        ggml_tensor * products[3];
+        for (uint32_t i = 0; i < o; ++i) {
+            auto * w = ggml_new_tensor_2d(ctx, type_a, k, i == 0 ? m : 16);
+            products[i] = ggml_mul_mat(ctx, w, x);
+        }
+        auto * tail = o == 3 ? ggml_concat(ctx, products[1], products[2], 0) : products[1];
+        return ggml_concat(ctx, products[0], tail, 0);
+    }
+};
+
 // MUL_MAT with the result type set by ggml_set_compute_type, then changed by ggml_set_type if set_type is given
 struct test_mul_mat_compute_type : public test_mul_mat {
     const ggml_type type_dst;
@@ -1255,6 +1271,16 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 37, n, 7*256, {1, 1}, {1, 1}));
         }
         test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 67, 1,  6656, {1, 1}, {1, 1}));
+        if (type == GGML_TYPE_XE_T3 || type == GGML_TYPE_XE_T4) {
+            for (int n : {1, 8, 16}) {
+                test_cases.emplace_back(new test_xeiron_projections(type, n, 2));
+                test_cases.emplace_back(new test_xeiron_projections(type, n, 3));
+            }
+        }
+        if (type >= GGML_TYPE_XE_P4) {
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16, 5, 256, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 80, 9, 6656, {1, 1}, {1, 1}));
+        }
         for (int n : {6, 8, 11, 16}) {
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 48, n, 7*256, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 6656, n, 1024, {1, 1}, {1, 1}));

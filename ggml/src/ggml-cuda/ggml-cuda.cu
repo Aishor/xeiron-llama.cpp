@@ -2968,6 +2968,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 int nodes_to_skip = ggml_cuda_fusion_disabled(cuda_ctx->device) ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+                if (!nodes_to_skip && node->op == GGML_OP_MUL_MAT && !is_concurrent_event_active &&
+                        ggml_cuda_is_xeiron(node->src[0]->type) && !ggml_cuda_fusion_disabled(cuda_ctx->device) &&
+                        !ggml_cuda_internal_async_open(*cuda_ctx) && stream_ctx.concurrent_events.empty()) {
+                    nodes_to_skip = ggml_cuda_xeiron_group(*cuda_ctx, cgraph->nodes + i, cgraph->n_nodes - i);
+                }
+#endif
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));

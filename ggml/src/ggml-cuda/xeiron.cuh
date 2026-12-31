@@ -17,5 +17,6 @@ inline bool ggml_cuda_xeiron_needs_copy(const ggml_tensor * src, const ggml_tens
 
 bool ggml_cuda_xeiron_supports(const ggml_tensor * op);
 void ggml_cuda_xeiron_prepare(ggml_backend_cuda_context & ctx, ggml_cgraph * graph);
+int ggml_cuda_xeiron_group(ggml_backend_cuda_context & ctx, ggml_tensor ** nodes, int count);
 void ggml_cuda_xeiron(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 #endif

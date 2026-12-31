@@ -93,6 +93,14 @@ llama_model_muse_glimmer::graph::graph(const llm_graph_params & params)
             auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
                     n_embd_head, n_head, n_head_kv, il);
 
+            // Keep the three projections adjacent for a shared CUDA launch. The order must not depend on n_tokens, or each batch reallocates the graph.
+            if (model.layers[il].wq && model.layers[il].wq->type == GGML_TYPE_XE_T4 &&
+                    Qcur->op == GGML_OP_RESHAPE && Kcur->op == GGML_OP_RESHAPE && Vcur->op == GGML_OP_RESHAPE) {
+                ggml_build_forward_expand(gf, Qcur->src[0]);
+                ggml_build_forward_expand(gf, Kcur->src[0]);
+                ggml_build_forward_expand(gf, Vcur->src[0]);
+            }
+
             // QK-norm. attn_q_norm weight was synthesized at conversion to broadcast
             // qk_scale_factor across head_dim; attn_k_norm is identity (ones).
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
