@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Axel Rocholl Gullón
+#
+# Part of XEIRON. Free software under GNU GPL v3, with no warranty (see LICENSE-XEIRON).
+# Commercial license: xeiron.forge@gmail.com
+
 """Compare test-xeiron CPU rows to the XEIRON specification and optional Muse BF16 weights.
 
 Usage: python tests/test-xeiron-reference.py build/bin/test-xeiron A3-L.xeiron [more.xeiron ...] --original HF_DIR

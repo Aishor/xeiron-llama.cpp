@@ -1,5 +1,11 @@
 # XEIRON models
 
+> **Experiment, not maintained.** This branch is a proof that llama.cpp can open `.xeiron` files directly. It is frozen on an old llama.cpp commit, works with Muse Glimmer 1.5 only and was tested on a single card (RTX 5070 Ti). Use it at your own risk. The maintained engine is [XEIRON](https://github.com/Aishor/xeiron).
+>
+> **License.** llama.cpp stays under the MIT license (see `LICENSE`). The XEIRON additions and changes in this branch are under GPL-3.0-only (see `LICENSE-XEIRON`), so a build that includes them is distributed under the GPL. Commercial license: xeiron.forge@gmail.com. Models: [huggingface.co/Xeiron](https://huggingface.co/Xeiron).
+>
+> Build as usual llama.cpp: `cmake -B build -DGGML_CUDA=ON` and `cmake --build build --config Release`.
+
 This fork loads Muse Glimmer 1.5 text weights, the tokenizer and the chat template directly from a local XEIRON container. Use the same model option as for GGUF.
 
 ```sh

@@ -1,3 +1,5 @@
+> **This is the `xeiron` branch:** llama.cpp that opens XEIRON `.xeiron` models. Read [docs/xeiron.md](docs/xeiron.md) first.
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
